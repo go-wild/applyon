@@ -90,31 +90,6 @@ services:
         condition: service_healthy
     networks: [internal]
 
-  n8n:
-    image: n8nio/n8n:latest
-    restart: unless-stopped
-    environment:
-      DB_TYPE: postgresdb
-      DB_POSTGRESDB_HOST: postgres
-      DB_POSTGRESDB_PORT: "5432"
-      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB:?Set POSTGRES_DB}
-      DB_POSTGRESDB_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
-      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
-      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY}
-      N8N_SECURE_COOKIE: "true"
-      N8N_HOST: n8n.${DOMAIN:?Set DOMAIN}
-      N8N_PROTOCOL: https
-      WEBHOOK_URL: https://n8n.${DOMAIN:?Set DOMAIN}/
-      GENERIC_TIMEZONE: Europe/Moscow
-    volumes:
-      - n8n_data:/home/node/.n8n
-    expose:
-      - "5678"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    networks: [internal]
-
   miniapp:
     build: ./miniapp
     restart: unless-stopped
@@ -140,14 +115,11 @@ services:
         condition: service_healthy
       miniapp:
         condition: service_started
-      n8n:
-        condition: service_started
     networks: [internal]
 
 volumes:
   postgres_data:
   redis_data:
-  n8n_data:
   caddy_data:
   caddy_config:
 

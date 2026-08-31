@@ -4,12 +4,12 @@
 
 ```sh
 docker compose -f docker-compose.prod.yml ps
-docker compose -f docker-compose.prod.yml logs --tail=100 api bot searcher caddy n8n
+docker compose -f docker-compose.prod.yml logs --tail=100 api bot searcher caddy
 curl -fsS https://api.<DOMAIN>/health
 curl -I https://app.<DOMAIN>/
 ```
 
-Только Caddy публикует TCP `80/443`. PostgreSQL, Redis, API, searcher и Mini App доступны внутри Docker network. Searcher не имеет публичного domain.
+Только Caddy публикует TCP `80/443`. PostgreSQL, Redis, API, searcher и Mini App доступны внутри Docker network. Searcher не имеет публичного domain. n8n запускается только локальным compose и не входит в production stack.
 
 ## Updates
 

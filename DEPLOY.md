@@ -10,7 +10,6 @@
 
 - `app.<DOMAIN>` — Mini App;
 - `api.<DOMAIN>` — API;
-- `n8n.<DOMAIN>` — n8n.
 
 Searcher, PostgreSQL и Redis не получают публичных DNS-записей.
 
@@ -29,7 +28,6 @@ chmod 600 .env
 - `TELEGRAM_BOT_TOKEN`;
 - `OPENROUTER_API_KEY` и `OPENROUTER_MODEL`;
 - `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`;
-- длинный случайный `N8N_ENCRYPTION_KEY`.
 
 Для production оставьте:
 
@@ -74,7 +72,6 @@ curl -I https://app.<DOMAIN>/
 docker compose -f docker-compose.prod.yml logs --tail=100 api bot searcher caddy
 ```
 
-Проверяйте n8n через `https://n8n.<DOMAIN>/`.
 
 ## 6. Telegram Mini App
 
@@ -102,7 +99,7 @@ chmod +x scripts/backup-postgres.sh
 ```sh
 chmod +x scripts/restore-postgres.sh
 ./scripts/restore-postgres.sh backups/jobagent-<timestamp>.dump
-docker compose -f docker-compose.prod.yml restart api bot searcher n8n
+docker compose -f docker-compose.prod.yml restart api bot searcher
 ```
 
 Команда `pg_restore --clean` перезаписывает существующие объекты базы. Перед restore сохраните текущий backup.
@@ -116,4 +113,4 @@ docker compose -f docker-compose.prod.yml build
 docker compose -f docker-compose.prod.yml up -d
 ```
 
-После обновления проверьте `/health`, status контейнеров и логи. PostgreSQL, Redis и n8n volumes не удаляйте при обновлении.
+После обновления проверьте `/health`, status контейнеров и логи. PostgreSQL и Redis volumes не удаляйте при обновлении.

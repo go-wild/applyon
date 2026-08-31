@@ -35,12 +35,3 @@ api.{$DOMAIN} {
     }
     reverse_proxy api:8000
 }
-
-n8n.{$DOMAIN} {
-    encode gzip
-    header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options "nosniff"
-    }
-    reverse_proxy n8n:5678
-}
