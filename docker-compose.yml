@@ -1,0 +1,87 @@
+﻿services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: jobagent
+      POSTGRES_USER: jobagent
+      POSTGRES_PASSWORD: jobagent_change_me
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d
+    ports:
+      - "5434:5432"
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6380:6379"
+
+  api:
+    build: ./api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://jobagent:jobagent_change_me@postgres:5432/jobagent
+      REDIS_URL: redis://redis:6379/0
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      MINIAPP_DEV_MODE: ${MINIAPP_DEV_MODE:-false}
+      MINIAPP_DEV_CANDIDATE_ID: ${MINIAPP_DEV_CANDIDATE_ID:-}
+      FEED_MATCH_THRESHOLD: ${FEED_MATCH_THRESHOLD:-60}
+      SEARCHER_URL: http://searcher:8010
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+      - redis
+
+  bot:
+    build: ./bot
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL}
+      DATABASE_URL: postgresql://jobagent:jobagent_change_me@postgres:5432/jobagent
+    depends_on:
+      - postgres
+
+  searcher:
+    build: ./searcher
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://jobagent:jobagent_change_me@postgres:5432/jobagent
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL}
+      SEARCH_HTTP_TIMEOUT: "25"
+      MAX_JOBS_PER_SOURCE: "100"
+      MAX_DESCRIPTION_CHARS: "12000"
+      FEED_MATCH_THRESHOLD: ${FEED_MATCH_THRESHOLD:-60}
+    ports:
+      - "8010:8010"
+    depends_on:
+      - postgres
+      - redis
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: jobagent
+      DB_POSTGRESDB_USER: jobagent
+      DB_POSTGRESDB_PASSWORD: jobagent_change_me
+      N8N_ENCRYPTION_KEY: change-this-to-a-long-random-secret
+      N8N_SECURE_COOKIE: "false"
+      GENERIC_TIMEZONE: Europe/Paris
+    ports:
+      - "5679:5678"
+    depends_on:
+      - postgres
+
+volumes:
+  postgres_data:
+
+

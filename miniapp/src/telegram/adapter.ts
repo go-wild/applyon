@@ -1,0 +1,2 @@
+export type TelegramTheme = { background: string; surface: string; text: string; muted: string; accent: string }
+export const telegramAdapter = { getTheme(): TelegramTheme { const root = document.documentElement; return { background: root.dataset.background ?? '#f5f7fb', surface: root.dataset.surface ?? '#ffffff', text: root.dataset.text ?? '#172033', muted: root.dataset.muted ?? '#758099', accent: root.dataset.accent ?? '#635bff' } }, openLink(url: string) { window.open(url, '_blank', 'noopener,noreferrer') } }

@@ -1,0 +1,2 @@
+import { copy } from '../config/copy'
+export function ConfirmDialog({ onConfirm, onCancel }: { onConfirm: () => void; onCancel: () => void }) { return <div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true"><span className="dialog-icon">✦</span><h2>{copy.confirmTitle}</h2><p>{copy.confirmText}</p><div className="dialog-actions"><button className="secondary" onClick={onCancel}>{copy.cancel}</button><button className="primary" onClick={onConfirm}>{copy.confirm}</button></div></section></div> }

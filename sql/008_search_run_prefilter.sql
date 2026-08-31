@@ -1,0 +1,3 @@
+ALTER TABLE search_runs
+    ADD COLUMN IF NOT EXISTS prefiltered_count INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS source_metrics JSONB NOT NULL DEFAULT '{}'::jsonb;

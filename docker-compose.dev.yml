@@ -1,0 +1,5 @@
+services:
+  api:
+    environment:
+      MINIAPP_DEV_MODE: "true"
+      MINIAPP_DEV_CANDIDATE_ID: ${MINIAPP_DEV_CANDIDATE_ID:-1}

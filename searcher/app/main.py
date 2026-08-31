@@ -1,0 +1,766 @@
+import hashlib
+import html
+import json
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+import psycopg
+from bs4 import BeautifulSoup
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from openai import OpenAI
+from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceRegistry, UnsupportedStructureError, adapter_for_url, detect_custom_type
+
+DATABASE_URL = os.environ["DATABASE_URL"]
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip()
+REQUEST_TIMEOUT = float(os.environ.get("SEARCH_HTTP_TIMEOUT", "25"))
+MAX_JOBS_PER_SOURCE = int(os.environ.get("MAX_JOBS_PER_SOURCE", "100"))
+MAX_DESCRIPTION_CHARS = int(os.environ.get("MAX_DESCRIPTION_CHARS", "12000"))
+FEED_MATCH_THRESHOLD = int(os.environ.get("FEED_MATCH_THRESHOLD", "60"))
+
+app = FastAPI(title="ApplyOn Search Engine", version="0.2.0")
+
+
+def clean_html(value: str | None) -> str:
+    if not value:
+        return ""
+    soup = BeautifulSoup(html.unescape(value), "html.parser")
+    text = soup.get_text("\n")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def parse_datetime(value: Any):
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except Exception:
+            return None
+    raw = str(value).strip()
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def fingerprint(job: dict) -> str:
+    base = "|".join([
+        str(job.get("company") or "").lower().strip(),
+        str(job.get("title") or "").lower().strip(),
+        str(job.get("location") or "").lower().strip(),
+        str(job.get("source_url") or "").lower().strip(),
+    ])
+    return hashlib.sha256(base.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def fetch_remotive() -> list[dict]:
+    url = "https://remotive.com/api/remote-jobs"
+    with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
+        r = client.get(url, params={"limit": MAX_JOBS_PER_SOURCE})
+        r.raise_for_status()
+        data = r.json()
+    jobs = []
+    for item in (data.get("jobs") or [])[:MAX_JOBS_PER_SOURCE]:
+        jobs.append({
+            "source": "remotive",
+            "external_id": str(item.get("id") or item.get("url")),
+            "source_url": item.get("url"),
+            "title": item.get("title") or "Untitled",
+            "company": item.get("company_name"),
+            "location": item.get("candidate_required_location") or "Remote",
+            "salary_text": item.get("salary"),
+            "description": clean_html(item.get("description"))[:MAX_DESCRIPTION_CHARS],
+            "published_at": parse_datetime(item.get("publication_date")),
+            "raw_json": item,
+        })
+    return jobs
+
+
+def fetch_arbeitnow() -> list[dict]:
+    url = "https://www.arbeitnow.com/api/job-board-api"
+    with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
+        r = client.get(url)
+        r.raise_for_status()
+        data = r.json()
+    jobs = []
+    for item in (data.get("data") or [])[:MAX_JOBS_PER_SOURCE]:
+        external_id = item.get("slug") or item.get("url") or f"{item.get('company_name')}:{item.get('title')}"
+        jobs.append({
+            "source": "arbeitnow",
+            "external_id": str(external_id),
+            "source_url": item.get("url"),
+            "title": item.get("title") or "Untitled",
+            "company": item.get("company_name"),
+            "location": item.get("location"),
+            "salary_text": None,
+            "description": clean_html(item.get("description"))[:MAX_DESCRIPTION_CHARS],
+            "published_at": parse_datetime(item.get("created_at")),
+            "raw_json": item,
+        })
+    return jobs
+
+
+source_registry = SourceRegistry([
+    BuiltinSource("remotive", FunctionAdapter("remotive", "builtin", fetch_remotive)),
+    BuiltinSource("arbeitnow", FunctionAdapter("arbeitnow", "builtin", fetch_arbeitnow)),
+])
+
+
+def selected_sources(candidate_id: int) -> list[dict]:
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("SELECT source_mode,enabled_builtin_sources FROM candidate_source_settings WHERE candidate_id=%s", (candidate_id,))
+        settings = cur.fetchone()
+        cur.execute("SELECT id,url,enabled,status,detected_type,last_error FROM custom_sources WHERE candidate_id=%s AND enabled=TRUE ORDER BY id", (candidate_id,))
+        custom = cur.fetchall()
+    mode = settings[0] if settings else "AUTO"
+    enabled_builtin = settings[1] if settings else source_registry.builtin_names
+    result = []
+    if mode in {"AUTO", "MIXED"}:
+        for name in enabled_builtin:
+            source = source_registry.builtin(str(name))
+            if source:
+                result.append({"name": source.name, "adapter": source.adapter, "status": "ACTIVE"})
+    if mode in {"CUSTOM", "MIXED"}:
+        for source_id, url, _enabled, status, detected_type, last_error in custom:
+            result.append({"name": f"custom:{source_id}", "adapter": source_registry.custom(url), "status": status, "url": url, "detected_type": detected_type, "last_error": last_error, "source_id": source_id})
+    return result
+
+
+def get_candidate(candidate_id: int) -> dict:
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("SELECT id, profile_json, search_preferences FROM candidate_profiles WHERE id=%s", (candidate_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "candidate not found")
+        cur.execute("SELECT fact_key, fact_value, confidence FROM verified_facts WHERE candidate_id=%s ORDER BY id", (candidate_id,))
+        facts = [{"key": k, "value": v, "confidence": float(c) if c is not None else None} for k, v, c in cur.fetchall()]
+    return {"id": row[0], "profile": row[1] or {}, "preferences": row[2] or {}, "verified_facts": facts}
+
+
+def list_ready_candidates() -> list[int]:
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT id FROM candidate_profiles
+            WHERE COALESCE(profile_json, '{}'::jsonb) <> '{}'::jsonb
+              AND COALESCE(search_preferences, '{}'::jsonb) <> '{}'::jsonb
+            ORDER BY id
+        """)
+        return [r[0] for r in cur.fetchall()]
+
+
+def upsert_vacancy(job: dict) -> tuple[int, bool]:
+    fp = fingerprint(job)
+    raw_json = json.dumps(job.get("raw_json") or {}, ensure_ascii=False)
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("SELECT id FROM vacancies WHERE source=%s AND external_id=%s", (job["source"], job["external_id"]))
+        existing = cur.fetchone()
+        cur.execute("""
+            INSERT INTO vacancies(source,external_id,source_url,title,company,location,salary_text,description,raw_json,fingerprint,published_at)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
+            ON CONFLICT(source, external_id)
+            DO UPDATE SET source_url=EXCLUDED.source_url,
+                          title=EXCLUDED.title,
+                          company=EXCLUDED.company,
+                          location=EXCLUDED.location,
+                          salary_text=EXCLUDED.salary_text,
+                          description=EXCLUDED.description,
+                          raw_json=EXCLUDED.raw_json,
+                          fingerprint=EXCLUDED.fingerprint,
+                          published_at=COALESCE(EXCLUDED.published_at, vacancies.published_at)
+            RETURNING id
+        """, (
+            job["source"], job["external_id"], job.get("source_url"), job["title"], job.get("company"),
+            job.get("location"), job.get("salary_text"), job.get("description") or "", raw_json, fp, job.get("published_at")
+        ))
+        vacancy_id = cur.fetchone()[0]
+        conn.commit()
+    return vacancy_id, existing is None
+
+
+def existing_match(candidate_id: int, vacancy_id: int) -> bool:
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM vacancy_matches WHERE candidate_id=%s AND vacancy_id=%s", (candidate_id, vacancy_id))
+        return cur.fetchone() is not None
+
+
+def analyze_match(candidate: dict, job: dict) -> dict:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("OPENROUTER_API_KEY is missing")
+
+    client = OpenAI(
+        api_key=OPENROUTER_API_KEY,
+        base_url="https://openrouter.ai/api/v1"
+    )
+
+    prompt = f"""
+You are the strict decision engine of an autonomous job-application agent.
+
+Your priority is PRECISION, not application volume.
+A false APPLY is much worse than a false SKIP.
+
+Use ONLY facts explicitly contained in:
+1. candidate profile,
+2. search preferences,
+3. verified facts,
+4. vacancy text.
+
+Never invent, assume, infer, or upgrade candidate facts.
+
+Return ONLY valid JSON.
+
+OUTPUT SCHEMA:
+
+{{
+  "decision": "APPLY" | "SKIP" | "NEED_INFO",
+  "match_score": integer 0-100,
+
+  "must_have_requirements": [string],
+  "matched_must_haves": [string],
+  "hard_failures": [string],
+  "unknown_hard_requirements": [string],
+
+  "reasons": [string],
+  "missing_requirements": [string],
+  "blocking_questions": [string],
+  "summary": string
+}}
+
+STRICT DECISION LOGIC:
+
+STEP 1 ? IDENTIFY HARD REQUIREMENTS
+
+Separate vacancy requirements into:
+- MUST HAVE
+- NICE TO HAVE
+
+Examples of MUST HAVE:
+- required residence/country
+- work authorization
+- mandatory language level
+- mandatory degree/license/certification
+- current student status
+- mandatory years/type of professional experience
+- mandatory industry experience when explicitly required
+- required onsite/hybrid presence
+- required technical/product/developer experience
+- required legal eligibility
+
+STEP 2 ? HARD FAILURES
+
+A HARD FAILURE exists when the vacancy explicitly requires something
+and candidate data explicitly shows the candidate does not meet it.
+
+Examples:
+- Vacancy requires English C1; candidate has A2-B1.
+- Vacancy requires residence in USA for 3 years; candidate profile does not meet this.
+- Vacancy requires current university enrollment; candidate is not documented as a current student.
+- Vacancy requires German B1 and candidate has no verified German.
+- Vacancy is onsite/hybrid but preferences require remote-only.
+- Vacancy requires professional software development experience and candidate does not have it.
+
+Known hard failure => SKIP.
+
+Transferable skills NEVER compensate for a hard failure.
+
+STEP 3 ? UNKNOWN HARD REQUIREMENTS
+
+Use NEED_INFO ONLY when:
+- the requirement is genuinely mandatory;
+- the candidate profile does not contain enough information to determine it;
+- there is no existing evidence showing failure;
+- one short user answer could realistically change the decision.
+
+Do NOT use NEED_INFO when the available facts already show that the candidate fails.
+
+STEP 4 ? TRANSFERABLE EXPERIENCE
+
+Transferable experience can improve match_score for responsibilities
+and nice-to-have requirements.
+
+It CANNOT replace mandatory:
+- product-management experience,
+- software-development experience,
+- language level,
+- work authorization,
+- residency,
+- education,
+- certification,
+- industry experience explicitly marked mandatory.
+
+STEP 5 ? APPLY
+
+APPLY is allowed ONLY when ALL of the following are true:
+- no hard_failures;
+- no unknown_hard_requirements that block a truthful application;
+- all material MUST HAVE requirements are satisfied;
+- candidate can truthfully perform the role;
+- search preferences are satisfied;
+- match_score >= 80.
+
+A different job title alone is NOT a reason to reject the role.
+Compare actual responsibilities.
+
+STEP 6 ? SKIP
+
+SKIP when:
+- any hard requirement fails;
+- role conflicts with search preferences;
+- role is materially outside candidate experience;
+- candidate would need invented or exaggerated experience;
+- match_score < 70.
+
+For score 70-79:
+- APPLY is forbidden.
+- use SKIP unless a genuinely unknown hard fact justifies NEED_INFO.
+
+SPECIAL RULES:
+
+- Internship / Working Student / Praktikant / Trainee roles:
+  If the vacancy requires current student status and it is not verified,
+  do NOT assume it.
+  If available candidate data indicates the person is not a current student,
+  SKIP.
+
+- Language:
+  Never say a language level "should be sufficient".
+  Compare stated candidate level directly against stated vacancy requirement.
+
+- Location:
+  Never assume residency, citizenship, visa or work authorization.
+
+- Age:
+  Never infer or assume age from work history.
+
+- Industry:
+  Adult, gambling, finance, crypto, healthcare etc. must be assessed against
+  the user's stated exclusions/preferences and actual candidate experience.
+  Never assume willingness.
+
+FORBIDDEN REASONING PHRASES:
+- "assumed"
+- "probably"
+- "likely has"
+- "should be sufficient"
+- "appears to have"
+- "can be inferred"
+
+CANDIDATE PROFILE:
+{json.dumps(candidate['profile'], ensure_ascii=False)}
+
+SEARCH PREFERENCES:
+{json.dumps(candidate['preferences'], ensure_ascii=False)}
+
+VERIFIED FACTS:
+{json.dumps(candidate['verified_facts'], ensure_ascii=False)}
+
+VACANCY:
+Title: {job.get('title')}
+Company: {job.get('company')}
+Location: {job.get('location')}
+Salary: {job.get('salary_text')}
+Source: {job.get('source')}
+
+Description:
+{(job.get('description') or '')[:MAX_DESCRIPTION_CHARS]}
+"""
+
+    response = client.chat.completions.create(
+        model=OPENROUTER_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.0,
+    )
+
+    raw = response.choices[0].message.content or ""
+    raw = raw.strip()
+
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+
+    try:
+        result = json.loads(raw)
+    except Exception:
+        start_json, end_json = raw.find("{"), raw.rfind("}")
+        if start_json < 0 or end_json <= start_json:
+            raise RuntimeError(f"Model returned non-JSON: {raw[:500]}")
+        result = json.loads(raw[start_json:end_json + 1])
+
+    try:
+        score = max(0, min(100, int(result.get("match_score") or 0)))
+    except Exception:
+        score = 0
+
+    hard_failures = [
+        str(x).strip()
+        for x in (result.get("hard_failures") or [])
+        if str(x).strip()
+    ]
+
+    unknown_hard = [
+        str(x).strip()
+        for x in (result.get("unknown_hard_requirements") or [])
+        if str(x).strip()
+    ]
+
+    questions = [
+        str(x).strip()
+        for x in (result.get("blocking_questions") or [])
+        if str(x).strip()
+    ]
+
+    requested_decision = str(
+        result.get("decision") or "SKIP"
+    ).upper()
+
+    # Deterministic safety layer.
+    # AI recommendation cannot bypass these rules.
+
+    if hard_failures:
+        decision = "SKIP"
+
+    elif unknown_hard:
+        if questions:
+            decision = "NEED_INFO"
+        else:
+            decision = "SKIP"
+
+    elif score >= 80 and requested_decision == "APPLY":
+        decision = "APPLY"
+
+    elif 70 <= score < 80:
+        decision = "NEED_INFO" if questions else "SKIP"
+
+    else:
+        decision = "SKIP"
+
+    # APPLY must never survive below threshold.
+    if decision == "APPLY" and score < 80:
+        decision = "SKIP"
+
+    result["decision"] = decision
+    result["match_score"] = score
+    result["hard_failures"] = hard_failures
+    result["unknown_hard_requirements"] = unknown_hard
+    result["blocking_questions"] = questions
+
+    return result
+
+
+def _preference_text(preferences: dict, keys: tuple[str, ...]) -> str:
+    return " ".join(str(preferences.get(key) or "") for key in keys).lower()
+
+
+def _job_text(job: dict) -> str:
+    return " ".join(str(job.get(key) or "") for key in ("title", "company", "location", "description")).lower()
+
+
+def _preference_allows(preferences: dict, keys: tuple[str, ...]) -> bool:
+    value = _preference_text(preferences, keys)
+    return any(token in value for token in ("allow", "allowed", "разреш", "да", "yes", "true"))
+
+
+def _candidate_has_language(candidate: dict, language: str) -> bool:
+    needle = language.lower()
+    values = [str(item.get("key") or "") + " " + str(item.get("value") or "") for item in candidate.get("verified_facts", [])]
+    values.extend(str(candidate.get("preferences", {}).get(key) or "") for key in ("languages", "required_language", "language"))
+    return any(needle in value.lower() for value in values)
+
+
+def prefilter_vacancy(candidate: dict, job: dict) -> dict:
+    """Return a conservative deterministic decision before any OpenRouter call."""
+    preferences = candidate.get("preferences") or {}
+    text = _job_text(job)
+    title = str(job.get("title") or "").lower()
+    reasons: list[dict[str, str]] = []
+
+    if not _preference_allows(preferences, ("internships", "allow_internships", "student_roles")) and re.search(r"\b(intern(ship)?|praktikum|werkstudent|working student|trainee)\b", text):
+        reasons.append({"code": "INTERNSHIP", "text": "Internship or student role is not allowed by preferences"})
+
+    remote_only = _preference_text(preferences, ("work_format", "work_mode", "remote"))
+    if any(token in remote_only for token in ("только удал", "remote only", "fully remote", "100% remote")) and re.search(r"\b(onsite|on-site|hybrid|office-based|vor ort|vorort|büro)\b", text):
+        reasons.append({"code": "ONSITE_CONFLICT", "text": "Explicit onsite or hybrid format conflicts with remote-only preference"})
+
+    developer_title = re.search(r"\b(software|data|backend|frontend|full[- ]stack|devops|machine learning|ml)\s+(developer|engineer|entwickler|ingenieur)\b|\b(senior|staff|principal)\s+[^\n]{0,30}\b(developer|engineer|entwickler|ingenieur)\b", title)
+    target_roles = _preference_text(preferences, ("target_roles", "roles", "desired_roles")) + " " + json.dumps(candidate.get("profile") or {}, ensure_ascii=False).lower()
+    if developer_title and not re.search(r"\b(developer|software engineer|data engineer|backend|frontend|devops|programmer|разработчик)\b", target_roles):
+        reasons.append({"code": "DEVELOPER_ROLE", "text": "Software/data developer role is outside target roles"})
+
+    language_patterns = {
+        "german": r"\b(german|deutsch|deutsche|немецк(?:ий|ого|ому))\b[^.\n]{0,80}\b(required|mandatory|fluent|c1|c2|b2|must)\b|\b(required|mandatory|fluent|c1|c2|b2|must)\b[^.\n]{0,80}\b(german|deutsch|немецк)",
+        "french": r"\b(french|français|французск)\b[^.\n]{0,80}\b(required|mandatory|fluent|c1|c2|b2|must)\b|\b(required|mandatory|fluent|c1|c2|b2|must)\b[^.\n]{0,80}\b(french|français|французск)",
+        "spanish": r"\b(spanish|español|испанск)\b[^.\n]{0,80}\b(required|mandatory|fluent|c1|c2|b2|must)\b|\b(required|mandatory|fluent|c1|c2|b2|must)\b[^.\n]{0,80}\b(spanish|español|испанск)",
+    }
+    for language, pattern in language_patterns.items():
+        if re.search(pattern, text, re.IGNORECASE) and not _candidate_has_language(candidate, language):
+            reasons.append({"code": "MANDATORY_LANGUAGE", "text": f"Explicit mandatory {language} requirement is not verified for candidate"})
+            break
+
+    if re.search(r"\b(must be|currently|enrolled|active)\b[^.\n]{0,40}\b(student|studying|university|college)\b|\b(student|university|college)\b[^.\n]{0,40}\b(required|mandatory|must)\b", text):
+        reasons.append({"code": "STUDENT_REQUIRED", "text": "Vacancy explicitly requires student status"})
+
+    excluded = _preference_text(preferences, ("excluded_roles", "excluded_categories", "prohibited_roles"))
+    if re.search(r"(звонк|phone|call|телефон|cold call|telemarketing)", excluded) and re.search(r"\b(phone|call|cold call|telemarketing|telesales|telefon|inside sales)\b", text):
+        reasons.append({"code": "PHONE_SALES", "text": "Explicit phone-sales work conflicts with excluded roles"})
+
+    return {
+        "decision": "PREFILTER_SKIP" if reasons else "PASS_TO_AI",
+        "reason_codes": [item["code"] for item in reasons],
+        "reasons": reasons,
+    }
+
+
+def save_match(candidate_id: int, vacancy_id: int, result: dict):
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        reasons = list(result.get("reasons") or [])
+        if result.get("summary"):
+            reasons.append(str(result["summary"]))
+        missing = list(result.get("missing_requirements") or [])
+        questions = list(result.get("blocking_questions") or [])
+        if questions:
+            missing.extend([f"QUESTION: {x}" for x in questions])
+        cur.execute("""
+            INSERT INTO vacancy_matches(candidate_id,vacancy_id,match_score,decision,reasons,missing_requirements,hard_failures)
+            VALUES(%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb)
+            ON CONFLICT(candidate_id,vacancy_id)
+            DO UPDATE SET match_score=EXCLUDED.match_score,
+                          decision=EXCLUDED.decision,
+                          reasons=EXCLUDED.reasons,
+                          missing_requirements=EXCLUDED.missing_requirements,
+                          hard_failures=EXCLUDED.hard_failures,
+                          created_at=NOW()
+        """, (
+            candidate_id, vacancy_id, result["match_score"], result["decision"],
+            json.dumps(reasons, ensure_ascii=False), json.dumps(missing, ensure_ascii=False),
+            json.dumps(result.get("hard_failures") or [], ensure_ascii=False)
+        ))
+        conn.commit()
+
+
+def feed_eligible(result: dict) -> bool:
+    decision = str(result.get("decision") or "SKIP").upper()
+    score = int(result.get("match_score") or 0)
+    hard_failures = result.get("hard_failures") or []
+    return not hard_failures and (decision in {"APPLY", "NEED_INFO"} or (decision == "SKIP" and score >= FEED_MATCH_THRESHOLD))
+
+
+def run_payload(row: tuple) -> dict:
+    return {
+        "run_id": row[0], "status": row[1], "fetched_count": row[2] or 0,
+        "prefiltered_count": row[3] or 0, "analyzed_count": row[4] or 0,
+        "apply_count": row[5] or 0, "skip_count": row[6] or 0,
+        "need_info_count": row[7] or 0, "show_count": row[8] or 0,
+        "error_count": row[9] or 0, "source_metrics": row[10] or {},
+        "started_at": row[11], "finished_at": row[12],
+    }
+
+
+def update_run_progress(run_id: int, stats: dict, status: str | None = None, error_text: str | None = None, finish: bool = False):
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE search_runs
+            SET status=COALESCE(%s, status), fetched_count=%s, new_vacancies_count=%s,
+                prefiltered_count=%s, analyzed_count=%s, apply_count=%s, skip_count=%s,
+                need_info_count=%s, show_count=%s, error_count=%s, source_metrics=%s::jsonb,
+                error_text=COALESCE(%s, error_text),
+                finished_at=CASE WHEN %s THEN NOW() ELSE finished_at END
+            WHERE id=%s
+        """, (status, stats["fetched"], stats["new"], stats["prefiltered"], stats["analyzed"],
+              stats["APPLY"], stats["SKIP"], stats["NEED_INFO"], stats["SHOW"], len(stats["errors"]),
+              json.dumps(stats["sources"], ensure_ascii=False), error_text, finish, run_id))
+
+
+def create_search_run(candidate_id: int, sources: list[str]) -> tuple[int, bool]:
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("SELECT id FROM search_runs WHERE candidate_id=%s AND status='running' ORDER BY id DESC LIMIT 1", (candidate_id,))
+        active = cur.fetchone()
+        if active:
+            return active[0], False
+        try:
+            cur.execute("INSERT INTO search_runs(candidate_id,sources) VALUES(%s,%s::jsonb) RETURNING id", (candidate_id, json.dumps(sources)))
+            return cur.fetchone()[0], True
+        except psycopg.errors.UniqueViolation:
+            conn.rollback()
+            cur.execute("SELECT id FROM search_runs WHERE candidate_id=%s AND status='running' ORDER BY id DESC LIMIT 1", (candidate_id,))
+            active = cur.fetchone()
+            if not active:
+                raise
+            return active[0], False
+
+
+def update_custom_source_status(source_id: int, status: str, error: str | None = None):
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE custom_sources SET status=%s,last_error=%s,last_checked_at=NOW() WHERE id=%s", (status, error, source_id))
+
+
+def process_run(run_id: int, candidate_id: int):
+    stats = {"fetched": 0, "new": 0, "prefiltered": 0, "analyzed": 0, "APPLY": 0, "SKIP": 0,
+             "NEED_INFO": 0, "SHOW": 0, "errors": [], "sources": {}}
+    try:
+        candidate = get_candidate(candidate_id)
+        all_jobs = []
+        for source in selected_sources(candidate_id):
+            name = source["name"]
+            stats["sources"][name] = {"status": source["status"], "url": source.get("url"), "detected_type": source.get("detected_type"), "fetched": 0, "passed_prefilter": 0, "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0}
+            if not source.get("adapter"):
+                continue
+            try:
+                source_jobs = source["adapter"].fetch(source.get("url"))
+                if source.get("source_id"):
+                    update_custom_source_status(source["source_id"], "ACTIVE")
+                stats["sources"][name]["fetched"] = len(source_jobs)
+                all_jobs.extend((job, name) for job in source_jobs)
+                stats["fetched"] = len(all_jobs)
+                update_run_progress(run_id, stats)
+            except UnsupportedStructureError as exc:
+                if source.get("source_id"):
+                    update_custom_source_status(source["source_id"], "NEEDS_ADAPTER", str(exc))
+                stats["sources"][name]["status"] = "NEEDS_ADAPTER"
+                stats["sources"][name]["errors"] += 1
+                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
+            except httpx.HTTPError as exc:
+                if source.get("source_id"):
+                    update_custom_source_status(source["source_id"], "ERROR", str(exc))
+                stats["sources"][name]["status"] = "ERROR"
+                stats["sources"][name]["errors"] += 1
+                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
+            except Exception as exc:
+                if source.get("source_id"):
+                    update_custom_source_status(source["source_id"], "ERROR", str(exc))
+                stats["sources"][name]["status"] = "ERROR"
+                stats["sources"][name]["errors"] += 1
+                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
+
+        for job, source_name in all_jobs:
+            source_metrics = stats["sources"][source_name]
+            try:
+                prefilter = prefilter_vacancy(candidate, job)
+                if prefilter["decision"] == "PREFILTER_SKIP":
+                    stats["prefiltered"] += 1
+                    source_metrics["prefiltered"] += 1
+                    update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
+                    continue
+                source_metrics["passed_prefilter"] += 1
+                vacancy_id, is_new = upsert_vacancy(job)
+                if is_new:
+                    stats["new"] += 1
+                if not existing_match(candidate_id, vacancy_id):
+                    result = analyze_match(candidate, job)
+                    save_match(candidate_id, vacancy_id, result)
+                    stats["analyzed"] += 1
+                    source_metrics["analyzed"] += 1
+                    stats[result["decision"]] += 1
+                    if feed_eligible(result):
+                        stats["SHOW"] += 1
+                        source_metrics["show"] += 1
+            except Exception as exc:
+                source_metrics["errors"] += 1
+                stats["errors"].append(f"{job.get('source')}:{job.get('external_id')}: {type(exc).__name__}: {exc}")
+            update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
+
+        update_run_progress(run_id, stats, status="done", error_text="\n".join(stats["errors"][:50]) or None, finish=True)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        stats["errors"].append(message)
+        try:
+            update_run_progress(run_id, stats, status="failed", error_text="\n".join(stats["errors"][:50]), finish=True)
+        except Exception:
+            pass
+
+
+def get_run(run_id: int) -> dict:
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
+                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at
+            FROM search_runs WHERE id=%s
+        """, (run_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Search run not found")
+    return run_payload(row)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": OPENROUTER_MODEL, "sources": source_registry.builtin_names}
+
+
+@app.post("/sources/check")
+def check_source(payload: dict):
+    url = str(payload.get("url") or "").strip()
+    detected_type = detect_custom_type(url)
+    adapter = adapter_for_url(url)
+    if not detected_type or not adapter:
+        return {"status": "NEEDS_ADAPTER", "detected_type": detected_type, "fetched_count": 0, "error": "This source is not supported yet"}
+    try:
+        jobs = adapter.fetch(url)
+        return {"status": "ACTIVE", "detected_type": detected_type, "fetched_count": len(jobs), "error": None}
+    except UnsupportedStructureError as exc:
+        return {"status": "NEEDS_ADAPTER", "detected_type": detected_type, "fetched_count": 0, "error": str(exc)}
+    except httpx.HTTPError as exc:
+        return {"status": "ERROR", "detected_type": detected_type, "fetched_count": 0, "error": str(exc)}
+    except Exception as exc:
+        return {"status": "ERROR", "detected_type": detected_type, "fetched_count": 0, "error": str(exc)}
+
+
+@app.post("/run")
+def run(background_tasks: BackgroundTasks, candidate_id: int | None = None):
+    ids = [candidate_id] if candidate_id is not None else list_ready_candidates()
+    if not ids:
+        raise HTTPException(409, "No candidates with completed profile and search preferences")
+    sources = ["remotive", "arbeitnow"]
+    runs = []
+    for cid in ids:
+        run_id, should_start = create_search_run(cid, sources)
+        if should_start:
+            background_tasks.add_task(process_run, run_id, cid)
+        runs.append({"run_id": run_id, "status": "running"})
+    return runs[0] if candidate_id is not None or len(runs) == 1 else {"runs": runs}
+
+
+@app.get("/runs/latest")
+def latest_run(candidate_id: int):
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
+                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at
+            FROM search_runs WHERE candidate_id=%s ORDER BY id DESC LIMIT 1
+        """, (candidate_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Search run not found")
+    return run_payload(row)
+
+
+@app.get("/runs/{run_id}")
+def run_status(run_id: int):
+    return get_run(run_id)
+
+
+@app.get("/matches")
+def matches(candidate_id: int, decision: str = "APPLY", limit: int = 30):
+    decision = decision.upper()
+    limit = max(1, min(100, limit))
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT v.id,v.title,v.company,v.location,v.salary_text,v.source_url,v.source,m.match_score,m.decision,m.reasons,m.missing_requirements,m.created_at
+            FROM vacancy_matches m
+            JOIN vacancies v ON v.id=m.vacancy_id
+            WHERE m.candidate_id=%s AND m.decision=%s
+            ORDER BY m.match_score DESC,m.created_at DESC
+            LIMIT %s
+        """, (candidate_id, decision, limit))
+        rows = cur.fetchall()
+    return {"items": [
+        {"vacancy_id":r[0],"title":r[1],"company":r[2],"location":r[3],"salary":r[4],"url":r[5],"source":r[6],"score":r[7],"decision":r[8],"reasons":r[9],"missing":r[10],"matched_at":r[11]}
+        for r in rows
+    ]}

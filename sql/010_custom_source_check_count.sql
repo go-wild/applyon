@@ -1,0 +1,2 @@
+ALTER TABLE custom_sources
+    ADD COLUMN IF NOT EXISTS last_fetched_count INTEGER NOT NULL DEFAULT 0;

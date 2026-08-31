@@ -1,0 +1,46 @@
+{
+    email {$ACME_EMAIL}
+}
+
+app.{$DOMAIN} {
+    encode gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    handle /api/* {
+        reverse_proxy api:8000
+    }
+
+    handle /run {
+        reverse_proxy searcher:8010
+    }
+
+    handle /runs/* {
+        reverse_proxy searcher:8010
+    }
+
+    handle {
+        reverse_proxy miniapp:80
+    }
+}
+
+api.{$DOMAIN} {
+    encode gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+    }
+    reverse_proxy api:8000
+}
+
+n8n.{$DOMAIN} {
+    encode gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+    }
+    reverse_proxy n8n:5678
+}
