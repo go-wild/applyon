@@ -1,5 +1,7 @@
 import os
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +31,20 @@ class FakeCompletion:
 
 
 class SearchReliabilityTests(unittest.TestCase):
+    def test_dedupe_uses_external_url_and_normalized_job_keys(self):
+        jobs = [
+            ({"source": "a", "external_id": "1", "source_url": "https://jobs.test/1?utm_source=x", "company": "Acme", "title": "Project Manager", "location": "Remote"}, "a"),
+            ({"source": "b", "external_id": "other", "source_url": "https://jobs.test/1", "company": "Different", "title": "Different", "location": "Office"}, "b"),
+            ({"source": "c", "external_id": "3", "company": " Acme ", "title": "Project   Manager", "location": "Remote"}, "c"),
+        ]
+        self.assertEqual(len(main.dedupe_jobs(jobs)), 1)
+
+    def test_priority_ordering_is_deterministic(self):
+        candidate = {"preferences": {"target_roles": "Project Manager"}}
+        preferred = {"title": "Project Manager", "description": "Remote", "salary_text": "$100", "published_at": "2026-08-31T00:00:00+00:00"}
+        other = {"title": "Assistant", "description": "Onsite", "published_at": "2026-01-01T00:00:00+00:00"}
+        self.assertGreater(main.cheap_priority_score(candidate, preferred), main.cheap_priority_score(candidate, other))
+
     def test_hanging_ai_is_bounded_by_timeout_retries(self):
         completion = FakeCompletion(error=TimeoutError("provider timed out"))
         client = SimpleNamespace(chat=SimpleNamespace(completions=completion))
@@ -83,6 +99,69 @@ class SearchReliabilityTests(unittest.TestCase):
         final_stats = progress.call_args.args[1]
         self.assertEqual(final_stats["analyzed"], 1)
         self.assertEqual(len(final_stats["errors"]), 1)
+        self.assertEqual(progress.call_args.kwargs["status"], "done")
+
+    def test_show_is_persisted_before_run_finishes_and_candidate_is_scoped(self):
+        job = {"source": "test", "external_id": "good", "title": "Good"}
+        source = {"name": "test", "status": "ACTIVE", "adapter": SimpleNamespace(fetch=lambda _url: [job])}
+        progress = Mock()
+        save = Mock()
+        with patch.object(main, "get_candidate", return_value={"id": 7, "profile": {}, "preferences": {}, "verified_facts": []}) as get_candidate, \
+             patch.object(main, "selected_sources", return_value=[source]), \
+             patch.object(main, "update_run_progress", progress), \
+             patch.object(main, "prefilter_vacancy", return_value={"decision": "PASS_TO_AI"}), \
+             patch.object(main, "upsert_vacancy", return_value=(70, True)), \
+             patch.object(main, "existing_match", return_value=False), \
+             patch.object(main, "analyze_match", return_value={"decision": "APPLY", "match_score": 90}), \
+             patch.object(main, "save_match", save), \
+             patch.object(main, "feed_eligible", return_value=True):
+            main.process_run(11, 7)
+
+        get_candidate.assert_called_once_with(7)
+        save.assert_called_once_with(7, 70, {"decision": "APPLY", "match_score": 90})
+        progress_calls = progress.call_args_list
+        self.assertTrue(any(call.args[1]["SHOW"] == 1 and call.kwargs.get("finish") is not True for call in progress_calls))
+
+    def test_ai_analysis_runs_concurrently(self):
+        jobs = [{"source": "test", "external_id": str(i), "title": f"Job {i}"} for i in range(4)]
+        source = {"name": "test", "status": "ACTIVE", "adapter": SimpleNamespace(fetch=lambda _url: jobs)}
+        lock = threading.Lock()
+        active = 0
+        maximum = 0
+
+        def analyze(_candidate, _job):
+            nonlocal active, maximum
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return {"decision": "SKIP", "match_score": 70}
+
+        with patch.object(main, "get_candidate", return_value={"id": 1, "profile": {}, "preferences": {}, "verified_facts": []}), \
+             patch.object(main, "selected_sources", return_value=[source]), patch.object(main, "update_run_progress"), \
+             patch.object(main, "prefilter_vacancy", return_value={"decision": "PASS_TO_AI"}), \
+             patch.object(main, "upsert_vacancy", side_effect=[(i, True) for i in range(4)]), \
+             patch.object(main, "existing_match", return_value=False), patch.object(main, "analyze_match", side_effect=analyze), \
+             patch.object(main, "save_match"), patch.object(main, "feed_eligible", return_value=False), \
+             patch.object(main, "AI_CONCURRENCY", 4):
+            main.process_run(12, 1)
+        self.assertGreater(maximum, 1)
+
+    def test_source_failure_does_not_stop_other_sources(self):
+        good_job = {"source": "good", "external_id": "1", "title": "Good"}
+        sources = [
+            {"name": "bad", "status": "ACTIVE", "adapter": SimpleNamespace(fetch=lambda _url: (_ for _ in ()).throw(RuntimeError("source down")))},
+            {"name": "good", "status": "ACTIVE", "adapter": SimpleNamespace(fetch=lambda _url: [good_job])},
+        ]
+        progress = Mock()
+        with patch.object(main, "get_candidate", return_value={"id": 1, "profile": {}, "preferences": {}, "verified_facts": []}), \
+             patch.object(main, "selected_sources", return_value=sources), patch.object(main, "update_run_progress", progress), \
+             patch.object(main, "prefilter_vacancy", return_value={"decision": "PREFILTER_SKIP"}), \
+             patch.object(main, "upsert_vacancy"), patch.object(main, "existing_match"), patch.object(main, "analyze_match"), \
+             patch.object(main, "save_match"):
+            main.process_run(13, 1)
         self.assertEqual(progress.call_args.kwargs["status"], "done")
 
     def test_stale_run_is_marked_failed(self):

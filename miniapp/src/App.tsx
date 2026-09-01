@@ -26,12 +26,23 @@ import './source-settings.css'
 
 export default function App() {
   const [vacancies, setVacancies] = useState<VacancyViewModel[]>([]); const [favoriteVacancies, setFavoriteVacancies] = useState<VacancyViewModel[]>([]); const [history, setHistory] = useState<VacancyViewModel[]>([]); const [applied, setApplied] = useState<VacancyViewModel[]>([]); const [sourceSettings, setSourceSettings] = useState<SourceSettingsDto | null>(null); const [favoriteIds, setFavoriteIds] = useState<Set<number>>(new Set()); const [loading, setLoading] = useState(true); const [error, setError] = useState<string | null>(null); const [screen, setScreen] = useState<ScreenId>('cards'); const [details, setDetails] = useState<VacancyViewModel | null>(null); const [confirmation, setConfirmation] = useState<VacancyViewModel | null>(null); const [notice, setNotice] = useState<string | null>(null)
+  const hiddenIdsRef = useRef(new Set<number>())
   const dispatchRef = useRef<(command: { type: ActionId; payload?: unknown }) => void | Promise<void>>(() => undefined)
-  const loadData = useCallback(async () => { setLoading(true); setError(null); try { const [cards, favorites, applications, sources] = await Promise.all([vacancyApi.listMatches(), vacancyApi.listFavorites(), vacancyApi.listApplications(), vacancyApi.getSourceSettings()]); const mappedCards = cards.map(mapVacancy); const mappedFavorites = favorites.map(mapVacancy); setVacancies(mappedCards); setFavoriteVacancies(mappedFavorites); setFavoriteIds(new Set(mappedFavorites.map((item) => item.id))); setApplied(applications.map(mapVacancy)); setSourceSettings(sources) } catch { setError(copy.loadError) } finally { setLoading(false) } }, [])
+  const loadData = useCallback(async () => { setLoading(true); setError(null); try { const [cards, favorites, applications, sources] = await Promise.all([vacancyApi.listMatches(), vacancyApi.listFavorites(), vacancyApi.listApplications(), vacancyApi.getSourceSettings()]); const mappedCards = cards.map(mapVacancy); const mappedFavorites = favorites.map(mapVacancy); setVacancies(mappedCards.filter((item) => !hiddenIdsRef.current.has(item.id))); setFavoriteVacancies(mappedFavorites); setFavoriteIds(new Set(mappedFavorites.map((item) => item.id))); setApplied(applications.map(mapVacancy)); setSourceSettings(sources) } catch { setError(copy.loadError) } finally { setLoading(false) } }, [])
   useEffect(() => { loadData(); applyTelegramTheme() }, [loadData])
   useEffect(() => { if (!notice) return; const timer = window.setTimeout(() => setNotice(null), 2200); return () => window.clearTimeout(timer) }, [notice])
   const current = vacancies[0]
-  const { run: searchRun, error: searchError, starting, startSearch } = useSearchProgress()
+  const refreshRealtimeCards = useCallback(async () => {
+    try {
+      const mapped = (await vacancyApi.listMatches()).map(mapVacancy)
+      setVacancies((items) => {
+        const existing = new Set(items.map((item) => item.id))
+        const incoming = mapped.filter((item) => !existing.has(item.id) && !hiddenIdsRef.current.has(item.id))
+        return [...items, ...incoming]
+      })
+    } catch { /* Progress polling should not replace the deck with a global error. */ }
+  }, [])
+  const { run: searchRun, error: searchError, starting, startSearch } = useSearchProgress(refreshRealtimeCards)
   const completedRunRef = useRef<number | null>(null)
   useEffect(() => {
     if (searchRun?.status === 'done' && completedRunRef.current !== searchRun.run_id) {
@@ -44,12 +55,12 @@ export default function App() {
   const checkSource = async (id: number): Promise<SourceCheckDto> => { const result = await vacancyApi.checkCustomSource(id); setSourceSettings(await vacancyApi.getSourceSettings()); return result }
   const deleteSource = async (id: number) => { try { await vacancyApi.deleteCustomSource(id); setSourceSettings(await vacancyApi.getSourceSettings()) } catch { setError(copy.loadError) } }
   const toggleSource = async (id: number, enabled: boolean) => { try { await vacancyApi.toggleCustomSource(id, enabled); setSourceSettings(await vacancyApi.getSourceSettings()) } catch { setError(copy.loadError) } }
-  const removeCurrent = useCallback((decision: 'INTERESTED' | 'DISLIKE') => { if (!current) return; setHistory((items) => [...items, { ...current, userDecision: decision }]); setVacancies((items) => items.slice(1)); if (decision === 'DISLIKE') setNotice(copy.dislikeNotice) }, [current])
+  const removeCurrent = useCallback((decision: 'INTERESTED' | 'DISLIKE') => { if (!current) return; hiddenIdsRef.current.add(current.id); setHistory((items) => [...items, { ...current, userDecision: decision }]); setVacancies((items) => items.slice(1)); if (decision === 'DISLIKE') setNotice(copy.dislikeNotice) }, [current])
   const actionRegistry = useMemo(() => createActionRegistry({
     DISLIKE: () => { if (current) { vacancyApi.decide(current.id, 'DISLIKE').then(() => removeCurrent('DISLIKE')).catch(() => setError(copy.loadError)) } }, OPEN_APPLY_CONFIRMATION: (payload) => { const target = payload as VacancyViewModel | undefined; setConfirmation(target ?? current ?? null) }, LIKE: () => confirmation ? vacancyApi.decide(confirmation.id, 'LIKE') : Promise.resolve(),
     TOGGLE_FAVORITE: (payload) => { const vacancyId = Number(payload); if (!Number.isFinite(vacancyId)) return; vacancyApi.toggleFavorite(vacancyId).then((isFavorite) => { setFavoriteIds((ids) => { const next = new Set(ids); if (isFavorite) next.add(vacancyId); else next.delete(vacancyId); return next }); setFavoriteVacancies((items) => isFavorite ? [...items, vacancies.find((item) => item.id === vacancyId)].filter(Boolean) as VacancyViewModel[] : items.filter((item) => item.id !== vacancyId)); setNotice(isFavorite ? copy.favoriteSaved : copy.favoriteRemove) }).catch(() => setError(copy.loadError)) },
-    APPLY: () => { if (!confirmation) return; vacancyApi.apply(confirmation.id).then(() => { setApplied((items) => [...items, { ...confirmation, userDecision: 'INTERESTED' }]); setHistory((items) => [...items, { ...confirmation, userDecision: 'INTERESTED' }]); setVacancies((items) => items.filter((item) => item.id !== confirmation.id)); setConfirmation(null) }).catch(() => setError(copy.loadError)) },
-    CANCEL_APPLY: () => setConfirmation(null), UNDO: () => { const previous = history.at(-1); if (previous) { vacancyApi.undo(previous.id).then(() => { setVacancies((items) => [{ ...previous, userDecision: null }, ...items]); setHistory((items) => items.slice(0, -1)); setNotice(copy.undoNotice) }).catch(() => setError(copy.loadError)) } },
+    APPLY: () => { if (!confirmation) return; vacancyApi.apply(confirmation.id).then(() => { hiddenIdsRef.current.add(confirmation.id); setApplied((items) => [...items, { ...confirmation, userDecision: 'INTERESTED' }]); setHistory((items) => [...items, { ...confirmation, userDecision: 'INTERESTED' }]); setVacancies((items) => items.filter((item) => item.id !== confirmation.id)); setConfirmation(null) }).catch(() => setError(copy.loadError)) },
+    CANCEL_APPLY: () => setConfirmation(null), UNDO: () => { const previous = history.at(-1); if (previous) { vacancyApi.undo(previous.id).then(() => { hiddenIdsRef.current.delete(previous.id); setVacancies((items) => [{ ...previous, userDecision: null }, ...items]); setHistory((items) => items.slice(0, -1)); setNotice(copy.undoNotice) }).catch(() => setError(copy.loadError)) } },
     OPEN_DETAILS: (payload) => { setDetails(payload as VacancyViewModel); setScreen('details') }, BACK_TO_CARDS: () => { setDetails(null); setScreen('cards') }, OPEN_ORIGINAL: () => undefined
   }), [confirmation, current, history, removeCurrent])
   const dispatch = useMemo(() => createDispatcher(actionRegistry), [actionRegistry]); dispatchRef.current = dispatch

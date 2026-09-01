@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 import psycopg
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
 DATABASE_URL = os.environ.get('DATABASE_URL', '').replace('+psycopg', '')
@@ -19,6 +19,8 @@ MINIAPP_DEV_MODE = os.environ.get('MINIAPP_DEV_MODE', 'false').lower() == 'true'
 MINIAPP_DEV_CANDIDATE_ID = os.environ.get('MINIAPP_DEV_CANDIDATE_ID')
 FEED_MATCH_THRESHOLD = int(os.environ.get('FEED_MATCH_THRESHOLD', '60'))
 SEARCHER_URL = os.environ.get('SEARCHER_URL', 'http://searcher:8010').rstrip('/')
+BUILTIN_SOURCE_NAMES = ['remotive', 'arbeitnow', 'remoteok', 'himalayas', 'working_nomads', 'we_work_remotely', 'jobspresso', 'remote_co', 'nodesk', 'djinni', 'getmatch']
+DEFAULT_BUILTIN_SOURCE_NAMES = ['remotive', 'arbeitnow', 'remoteok', 'himalayas', 'working_nomads', 'we_work_remotely', 'jobspresso']
 app = FastAPI(title='Job Agent API', version='0.2.0')
 logger = logging.getLogger('applyon.dev_auth')
 logger.setLevel(logging.INFO)
@@ -98,10 +100,10 @@ CARD_SELECT = "v.id,v.title,v.company,v.location,v.salary_text,v.source_url,v.so
 def health(): return {'status': 'ok'}
 
 @app.get('/api/cards')
-def cards(x_telegram_init_data: str | None = Header(None), x_dev_candidate_id: str | None = Header(None)):
+def cards(limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0), x_telegram_init_data: str | None = Header(None), x_dev_candidate_id: str | None = Header(None)):
     cid = candidate(x_telegram_init_data, x_dev_candidate_id)
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
-        cur.execute(f"SELECT {CARD_SELECT} FROM vacancy_matches m JOIN vacancies v ON v.id=m.vacancy_id WHERE m.candidate_id=%s AND COALESCE(m.hard_failures,'[]'::jsonb)='[]'::jsonb AND (m.decision='APPLY' OR m.decision='NEED_INFO' OR (m.decision='SKIP' AND m.match_score >= %s)) AND COALESCE(m.user_decision,'') <> 'DISLIKE' AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.candidate_id=m.candidate_id AND a.vacancy_id=m.vacancy_id) ORDER BY m.match_score DESC NULLS LAST, COALESCE(v.published_at,v.found_at) DESC LIMIT 100", (cid, FEED_MATCH_THRESHOLD))
+        cur.execute(f"SELECT {CARD_SELECT} FROM vacancy_matches m JOIN vacancies v ON v.id=m.vacancy_id WHERE m.candidate_id=%s AND COALESCE(m.hard_failures,'[]'::jsonb)='[]'::jsonb AND (m.decision='APPLY' OR m.decision='NEED_INFO' OR (m.decision='SKIP' AND m.match_score >= %s)) AND COALESCE(m.user_decision,'') <> 'DISLIKE' AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.candidate_id=m.candidate_id AND a.vacancy_id=m.vacancy_id) ORDER BY m.match_score DESC NULLS LAST, COALESCE(v.published_at,v.found_at) DESC LIMIT %s OFFSET %s", (cid, FEED_MATCH_THRESHOLD, limit, offset))
         return {'items': [vacancy_row(row) for row in cur.fetchall()]}
 
 @app.get('/api/vacancies/{vacancy_id}')
@@ -183,7 +185,7 @@ def source_settings_payload(candidate_id: int):
         custom = cur.fetchall()
     return {
         'source_mode': settings[0] if settings else 'AUTO',
-        'enabled_builtin_sources': settings[1] if settings else ['remotive', 'arbeitnow'],
+        'enabled_builtin_sources': settings[1] if settings else DEFAULT_BUILTIN_SOURCE_NAMES[:],
         'custom_sources': [{'id': row[0], 'url': row[1], 'enabled': row[2], 'status': row[3], 'detected_type': row[4], 'last_error': row[5], 'last_checked_at': row[6], 'last_fetched_count': row[7]} for row in custom],
     }
 
@@ -196,7 +198,7 @@ def update_source_settings(body: SourceSettingsIn, x_telegram_init_data: str | N
     cid = candidate(x_telegram_init_data, x_dev_candidate_id)
     mode = body.source_mode.upper()
     if mode not in {'AUTO', 'CUSTOM', 'MIXED'}: raise HTTPException(400, 'source_mode must be AUTO, CUSTOM or MIXED')
-    enabled = sorted(set(body.enabled_builtin_sources) & {'remotive', 'arbeitnow'})
+    enabled = sorted(set(body.enabled_builtin_sources) & set(BUILTIN_SOURCE_NAMES))
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute("""
             INSERT INTO candidate_source_settings(candidate_id,source_mode,enabled_builtin_sources)
@@ -215,6 +217,7 @@ def add_custom_source(body: CustomSourceIn, x_telegram_init_data: str | None = H
     if parsed.scheme not in {'http', 'https'} or not parsed.netloc: raise HTTPException(400, 'Invalid source URL')
     host = parsed.hostname.lower() if parsed.hostname else ''
     detected = next((name for name in ('greenhouse', 'lever', 'ashby', 'workable', 'smartrecruiters') if name in host), None)
+    if host in {'t.me', 'telegram.me', 'www.telegram.me'}: detected = 'telegram'
     status = 'NEEDS_ADAPTER'
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute("""
@@ -255,7 +258,7 @@ def check_custom_source(source_id: int, x_telegram_init_data: str | None = Heade
             result = json.loads(response.read().decode())
     except (urllib.error.URLError, TimeoutError) as exc:
         result = {'status': 'ERROR', 'detected_type': None, 'fetched_count': 0, 'error': str(exc)}
-    status = result.get('status') if result.get('status') in {'ACTIVE', 'UNSUPPORTED', 'NEEDS_ADAPTER', 'ERROR'} else 'ERROR'
+    status = result.get('status') if result.get('status') in {'ACTIVE', 'UNSUPPORTED', 'NEEDS_ADAPTER', 'ERROR', 'BLOCKED'} else 'ERROR'
     error = result.get('error')
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute('UPDATE custom_sources SET status=%s,detected_type=%s,last_error=%s,last_checked_at=NOW(),last_fetched_count=%s WHERE id=%s AND candidate_id=%s', (status, result.get('detected_type'), error, int(result.get('fetched_count') or 0), source_id, cid)); conn.commit()

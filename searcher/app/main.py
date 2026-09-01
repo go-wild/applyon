@@ -5,15 +5,18 @@ import os
 import re
 import threading
 import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 import psycopg
 from bs4 import BeautifulSoup
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
-from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceRegistry, UnsupportedStructureError, adapter_for_url, detect_custom_type
+from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceBlockedError, SourceRegistry, UnsupportedBuiltinAdapter, UnsupportedStructureError, adapter_for_url, detect_custom_type
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -28,6 +31,8 @@ AI_RETRY_BASE_SECONDS = float(os.environ.get("SEARCH_AI_RETRY_BASE", "1"))
 AI_RETRY_MAX_SECONDS = float(os.environ.get("SEARCH_AI_RETRY_MAX", "8"))
 STALE_RUN_TIMEOUT_SECONDS = float(os.environ.get("SEARCH_RUN_STALE_TIMEOUT", "900"))
 WATCHDOG_INTERVAL_SECONDS = float(os.environ.get("SEARCH_RUN_WATCHDOG_INTERVAL", "60"))
+AI_CONCURRENCY = max(1, int(os.environ.get("SEARCH_AI_CONCURRENCY", "4")))
+ACTIVE_BUILTIN_SOURCE_NAMES = ["remotive", "arbeitnow", "remoteok", "himalayas", "working_nomads", "we_work_remotely", "jobspresso"]
 
 app = FastAPI(title="ApplyOn Search Engine", version="0.2.0")
 _watchdog_started = False
@@ -115,9 +120,124 @@ def fetch_arbeitnow() -> list[dict]:
     return jobs
 
 
+def fetch_remoteok() -> list[dict]:
+    with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
+        response = client.get("https://remoteok.com/api", headers={"Accept": "application/json", "User-Agent": "ApplyOn/1.0"})
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, list):
+        raise UnsupportedStructureError("RemoteOK payload is invalid")
+    jobs = []
+    for item in data:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("position"):
+            continue
+        jobs.append({
+            "source": "remoteok", "external_id": str(item["id"]),
+            "source_url": item.get("url") or f"https://remoteok.com/remote-jobs/{item['id']}",
+            "title": item["position"], "company": item.get("company"),
+            "location": item.get("location") or "Remote", "salary_text": item.get("salary_min") and f"{item.get('salary_min')} - {item.get('salary_max') or ''}" or None,
+            "description": clean_html(item.get("description"))[:MAX_DESCRIPTION_CHARS],
+            "published_at": parse_datetime(item.get("date")), "raw_json": item,
+        })
+    return jobs[:MAX_JOBS_PER_SOURCE]
+
+
+def fetch_himalayas() -> list[dict]:
+    with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
+        response = client.get("https://himalayas.app/jobs/api", headers={"Accept": "application/json", "User-Agent": "ApplyOn/1.0"})
+        response.raise_for_status()
+        data = response.json()
+    items = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise UnsupportedStructureError("Himalayas jobs payload is invalid")
+    jobs = []
+    for item in items[:MAX_JOBS_PER_SOURCE]:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("title"):
+            continue
+        jobs.append({
+            "source": "himalayas", "external_id": str(item["id"]), "source_url": item.get("url") or item.get("applicationLink"),
+            "title": item["title"], "company": item.get("companyName") or item.get("company"),
+            "location": item.get("location") or item.get("locationRestrictions") or "Remote", "salary_text": item.get("salary"),
+            "description": clean_html(item.get("description") or item.get("excerpt"))[:MAX_DESCRIPTION_CHARS],
+            "published_at": parse_datetime(item.get("pubDate") or item.get("publishedAt") or item.get("createdAt")), "raw_json": item,
+        })
+    return jobs
+
+
+def fetch_working_nomads() -> list[dict]:
+    with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
+        response = client.get("https://www.workingnomads.com/api/exposed_jobs/", headers={"Accept": "application/json", "User-Agent": "ApplyOn/1.0"})
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, list):
+        raise UnsupportedStructureError("Working Nomads jobs payload is invalid")
+    jobs = []
+    for item in data[:MAX_JOBS_PER_SOURCE]:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("title"):
+            continue
+        jobs.append({
+            "source": "working_nomads", "external_id": str(item["id"]), "source_url": item.get("url"),
+            "title": item["title"], "company": item.get("company_name") or item.get("company"),
+            "location": item.get("location") or "Remote", "salary_text": item.get("salary"),
+            "description": clean_html(item.get("description"))[:MAX_DESCRIPTION_CHARS],
+            "published_at": parse_datetime(item.get("date") or item.get("pub_date") or item.get("created_at")), "raw_json": item,
+        })
+    return jobs
+
+
+def fetch_rss(url: str, source: str) -> list[dict]:
+    with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
+        response = client.get(url, headers={"Accept": "application/rss+xml, application/xml", "User-Agent": "ApplyOn/1.0"})
+        response.raise_for_status()
+    try:
+        root = ET.fromstring(response.content)
+    except ET.ParseError as exc:
+        raise UnsupportedStructureError(f"{source} RSS payload is invalid") from exc
+    jobs = []
+    for item in root.findall(".//item")[:MAX_JOBS_PER_SOURCE]:
+        def value(name: str) -> str:
+            node = item.find(name)
+            return (node.text or "").strip() if node is not None and node.text else ""
+        title, link = value("title"), value("link")
+        if not title or not link:
+            continue
+        jobs.append({
+            "source": source, "external_id": link, "source_url": link, "title": title,
+            "company": value("author") or None, "location": "Remote", "salary_text": None,
+            "description": clean_html(value("description"))[:MAX_DESCRIPTION_CHARS],
+            "published_at": parse_datetime(value("pubDate")), "raw_json": {"title": title, "link": link, "description": value("description")},
+        })
+    return jobs
+
+
+def fetch_wwr() -> list[dict]:
+    return fetch_rss("https://weworkremotely.com/remote-jobs.rss", "we_work_remotely")
+
+
+def fetch_jobspresso() -> list[dict]:
+    return fetch_rss("https://jobspresso.co/remote-work/feed/", "jobspresso")
+
+
+def fetch_remote_co() -> list[dict]:
+    return fetch_rss("https://remote.co/remote-jobs/feed/", "remote_co")
+
+
+def fetch_nodesk() -> list[dict]:
+    return fetch_rss("https://nodesk.co/remote-jobs/feed/", "nodesk")
+
+
 source_registry = SourceRegistry([
     BuiltinSource("remotive", FunctionAdapter("remotive", "builtin", fetch_remotive)),
     BuiltinSource("arbeitnow", FunctionAdapter("arbeitnow", "builtin", fetch_arbeitnow)),
+    BuiltinSource("remoteok", FunctionAdapter("remoteok", "builtin", fetch_remoteok)),
+    BuiltinSource("himalayas", FunctionAdapter("himalayas", "builtin", fetch_himalayas)),
+    BuiltinSource("working_nomads", FunctionAdapter("working_nomads", "builtin", fetch_working_nomads)),
+    BuiltinSource("we_work_remotely", FunctionAdapter("we_work_remotely", "builtin", fetch_wwr)),
+    BuiltinSource("jobspresso", FunctionAdapter("jobspresso", "builtin", fetch_jobspresso)),
+    BuiltinSource("remote_co", UnsupportedBuiltinAdapter("remote_co", "builtin")),
+    BuiltinSource("nodesk", UnsupportedBuiltinAdapter("nodesk", "builtin")),
+    BuiltinSource("djinni", UnsupportedBuiltinAdapter("djinni", "builtin")),
+    BuiltinSource("getmatch", UnsupportedBuiltinAdapter("getmatch", "builtin")),
 ])
 
 
@@ -128,7 +248,7 @@ def selected_sources(candidate_id: int) -> list[dict]:
         cur.execute("SELECT id,url,enabled,status,detected_type,last_error FROM custom_sources WHERE candidate_id=%s AND enabled=TRUE ORDER BY id", (candidate_id,))
         custom = cur.fetchall()
     mode = settings[0] if settings else "AUTO"
-    enabled_builtin = settings[1] if settings else source_registry.builtin_names
+    enabled_builtin = settings[1] if settings else ACTIVE_BUILTIN_SOURCE_NAMES
     result = []
     if mode in {"AUTO", "MIXED"}:
         for name in enabled_builtin:
@@ -614,6 +734,63 @@ def feed_eligible(result: dict) -> bool:
     return not hard_failures and (decision in {"APPLY", "NEED_INFO"} or (decision == "SKIP" and score >= FEED_MATCH_THRESHOLD))
 
 
+def canonical_url(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    query = [(key, val) for key, val in parse_qsl(parsed.query, keep_blank_values=True) if key.lower() not in {"utm_source", "utm_medium", "utm_campaign", "ref", "source"}]
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), urlencode(query), ""))
+
+
+def vacancy_dedupe_keys(job: dict) -> set[str]:
+    source = str(job.get("source") or "").lower().strip()
+    external_id = str(job.get("external_id") or "").lower().strip()
+    url = canonical_url(job.get("source_url"))
+    company = re.sub(r"\s+", " ", str(job.get("company") or "").lower()).strip()
+    title = re.sub(r"\s+", " ", str(job.get("title") or "").lower()).strip()
+    location = re.sub(r"\s+", " ", str(job.get("location") or "").lower()).strip()
+    keys = {f"job:{company}|{title}|{location}"}
+    if external_id:
+        keys.add(f"external:{source}|{external_id}")
+    if url:
+        keys.add(f"url:{url}")
+    return keys
+
+
+def dedupe_jobs(jobs: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
+    seen: set[str] = set()
+    unique: list[tuple[dict, str]] = []
+    for job, source_name in jobs:
+        keys = vacancy_dedupe_keys(job)
+        if seen.intersection(keys):
+            continue
+        seen.update(keys)
+        unique.append((job, source_name))
+    return unique
+
+
+def cheap_priority_score(candidate: dict, job: dict) -> int:
+    """Deterministic ordering hint; it never changes AI or feed decisions."""
+    preferences = candidate.get("preferences") or {}
+    target_text = _preference_text(preferences, ("target_roles", "roles", "desired_roles"))
+    title = str(job.get("title") or "").lower()
+    score = 40
+    target_tokens = {token for token in re.findall(r"[a-zа-яё]{4,}", target_text) if token not in {"manager", "role", "roles"}}
+    if target_tokens.intersection(re.findall(r"[a-zа-яё]{4,}", title)):
+        score += 25
+    full_text = _job_text(job)
+    if any(token in full_text for token in ("remote", "remotely", "work from home", "distributed")):
+        score += 10
+    if job.get("salary_text"):
+        score += 5
+    published = parse_datetime(job.get("published_at"))
+    if published:
+        age_days = max(0, (datetime.now(timezone.utc) - (published if published.tzinfo else published.replace(tzinfo=timezone.utc))).days)
+        score += max(0, 20 - min(20, age_days))
+    return max(0, min(100, score))
+
+
 def run_payload(row: tuple) -> dict:
     return {
         "run_id": row[0], "status": row[1], "fetched_count": row[2] or 0,
@@ -727,6 +904,13 @@ def process_run(run_id: int, candidate_id: int):
                 stats["sources"][name]["errors"] += 1
                 stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
                 update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
+            except SourceBlockedError as exc:
+                if source.get("source_id"):
+                    update_custom_source_status(source["source_id"], "BLOCKED", str(exc))
+                stats["sources"][name]["status"] = "BLOCKED"
+                stats["sources"][name]["errors"] += 1
+                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
             except httpx.HTTPError as exc:
                 if source.get("source_id"):
                     update_custom_source_status(source["source_id"], "ERROR", str(exc))
@@ -742,7 +926,8 @@ def process_run(run_id: int, candidate_id: int):
                 stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
                 update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
 
-        for job, source_name in all_jobs:
+        ai_queue: list[tuple[dict, str]] = []
+        for job, source_name in dedupe_jobs(all_jobs):
             source_metrics = stats["sources"][source_name]
             try:
                 prefilter = prefilter_vacancy(candidate, job)
@@ -756,18 +941,32 @@ def process_run(run_id: int, candidate_id: int):
                 if is_new:
                     stats["new"] += 1
                 if not existing_match(candidate_id, vacancy_id):
-                    result = analyze_match(candidate, job)
-                    save_match(candidate_id, vacancy_id, result)
+                    job["_vacancy_id"] = vacancy_id
+                    ai_queue.append((job, source_name))
+            except Exception as exc:
+                source_metrics["errors"] += 1
+                stats["errors"].append(f"{job.get('source')}:{job.get('external_id')}: {type(exc).__name__}: {exc}")
+            update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
+
+        ai_queue.sort(key=lambda item: cheap_priority_score(candidate, item[0]), reverse=True)
+        with ThreadPoolExecutor(max_workers=AI_CONCURRENCY, thread_name_prefix="ai-match") as executor:
+            futures = {executor.submit(analyze_match, candidate, job): (job, source_name) for job, source_name in ai_queue}
+            for future in as_completed(futures):
+                job, source_name = futures[future]
+                source_metrics = stats["sources"][source_name]
+                try:
+                    result = future.result()
+                    save_match(candidate_id, job["_vacancy_id"], result)
                     stats["analyzed"] += 1
                     source_metrics["analyzed"] += 1
                     stats[result["decision"]] += 1
                     if feed_eligible(result):
                         stats["SHOW"] += 1
                         source_metrics["show"] += 1
-            except Exception as exc:
-                source_metrics["errors"] += 1
-                stats["errors"].append(f"{job.get('source')}:{job.get('external_id')}: {type(exc).__name__}: {exc}")
-            update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
+                except Exception as exc:
+                    source_metrics["errors"] += 1
+                    stats["errors"].append(f"{job.get('source')}:{job.get('external_id')}: {type(exc).__name__}: {exc}")
+                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
 
         update_run_progress(run_id, stats, status="done", error_text="\n".join(stats["errors"][:50]) or None, finish=True)
     except Exception as exc:
@@ -810,6 +1009,8 @@ def check_source(payload: dict):
         return {"status": "ACTIVE", "detected_type": detected_type, "fetched_count": len(jobs), "error": None}
     except UnsupportedStructureError as exc:
         return {"status": "NEEDS_ADAPTER", "detected_type": detected_type, "fetched_count": 0, "error": str(exc)}
+    except SourceBlockedError as exc:
+        return {"status": "BLOCKED", "detected_type": detected_type, "fetched_count": 0, "error": str(exc)}
     except httpx.HTTPError as exc:
         return {"status": "ERROR", "detected_type": detected_type, "fetched_count": 0, "error": str(exc)}
     except Exception as exc:

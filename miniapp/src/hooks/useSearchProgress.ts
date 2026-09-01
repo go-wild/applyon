@@ -4,7 +4,7 @@ import { ApiError } from '../api/client'
 import { vacancyApi } from '../api/vacancies'
 import { searchProgressConfig } from '../config/searchProgress'
 
-export function useSearchProgress() {
+export function useSearchProgress(onProgress?: (run: SearchRunDto) => void) {
   const [run, setRun] = useState<SearchRunDto | null>(null)
   const [runId, setRunId] = useState<number | null>(null)
   const [candidateId, setCandidateId] = useState<number | null>(null)
@@ -19,7 +19,7 @@ export function useSearchProgress() {
         const profile = await vacancyApi.getProfile()
         const latest = await vacancyApi.getLatestRun(profile.candidate_id)
         if (disposed) return
-        setCandidateId(profile.candidate_id); setRun(latest); setRunId(latest.run_id); setError(false)
+        setCandidateId(profile.candidate_id); setRun(latest); setRunId(latest.run_id); setError(false); onProgress?.(latest)
       } catch (reason) {
         if (disposed) return
         if (reason instanceof ApiError && reason.status === 404) { setRun(null); setRunId(null); setError(false) } else setError(true)
@@ -33,11 +33,11 @@ export function useSearchProgress() {
     if (!searchProgressConfig.enabled || !runId || run?.status !== 'running') return
     let disposed = false
     const poll = async () => {
-      try { const next = await vacancyApi.getRun(runId); if (!disposed) { setRun(next); setError(false) } } catch { if (!disposed) setError(true) }
+      try { const next = await vacancyApi.getRun(runId); if (!disposed) { setRun(next); setError(false); onProgress?.(next) } } catch { if (!disposed) setError(true) }
     }
     const timer = window.setInterval(() => { void poll() }, searchProgressConfig.pollingIntervalMs)
     return () => { disposed = true; window.clearInterval(timer) }
-  }, [runId, run?.status])
+  }, [runId, run?.status, onProgress])
 
   const startSearch = useCallback(async () => {
     if (starting || run?.status === 'running') return

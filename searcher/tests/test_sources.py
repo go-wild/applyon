@@ -9,6 +9,7 @@ from sources import (  # noqa: E402
     GreenhouseAdapter,
     LeverAdapter,
     SmartRecruitersAdapter,
+    TelegramSourceAdapter,
     WorkableAdapter,
     detect_custom_type,
     normalize_ashby,
@@ -27,6 +28,11 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(detect_custom_type("https://apply.workable.com/acme"), "workable")
         self.assertEqual(detect_custom_type("https://jobs.smartrecruiters.com/acme"), "smartrecruiters")
         self.assertIsNone(detect_custom_type("https://example.com/jobs"))
+        self.assertEqual(detect_custom_type("https://t.me/remote_jobs"), "telegram")
+
+    def test_telegram_adapter_is_explicitly_blocked_without_mtproto(self):
+        with self.assertRaisesRegex(RuntimeError, "MTProto credentials"):
+            TelegramSourceAdapter().fetch("https://t.me/remote_jobs")
 
     def test_normalizes_required_fields(self):
         greenhouse = normalize_greenhouse({"id": 1, "title": "Project Manager", "absolute_url": "https://boards.greenhouse.io/acme/jobs/1", "location": {"name": "Remote"}, "content": "<p>Lead projects</p>"}, "acme")

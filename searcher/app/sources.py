@@ -1,11 +1,16 @@
 import html
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Protocol
 from urllib.parse import urlparse
 
 class UnsupportedStructureError(RuntimeError):
+    pass
+
+
+class SourceBlockedError(RuntimeError):
     pass
 
 
@@ -30,6 +35,25 @@ class FunctionAdapter:
 
     def fetch(self, url: str | None = None) -> list[dict]:
         return self.fetcher()
+
+
+@dataclass(frozen=True)
+class UnsupportedBuiltinAdapter:
+    name: str
+    source_type: str
+
+    def fetch(self, url: str | None = None) -> list[dict]:
+        raise UnsupportedStructureError(f"{self.name} requires a dedicated adapter")
+
+
+@dataclass(frozen=True)
+class TelegramSourceAdapter:
+    name: str = "telegram"
+    source_type: str = "telegram"
+    status: str = "BLOCKED"
+
+    def fetch(self, url: str | None = None) -> list[dict]:
+        raise SourceBlockedError("Telegram channel ingestion requires MTProto credentials (TELEGRAM_API_ID and TELEGRAM_API_HASH)")
 
 
 def clean_description(value: object) -> str:
@@ -199,14 +223,14 @@ class SmartRecruitersAdapter:
         return [normalize_smartrecruiters(item, company) for item in jobs if isinstance(item, dict)]
 
 
-SUPPORTED_TYPES = {"greenhouse", "lever", "ashby", "workable", "smartrecruiters"}
-CUSTOM_ADAPTERS: dict[str, SourceAdapter] = {"greenhouse": GreenhouseAdapter(), "lever": LeverAdapter(), "ashby": AshbyAdapter(), "workable": WorkableAdapter(), "smartrecruiters": SmartRecruitersAdapter()}
+SUPPORTED_TYPES = {"greenhouse", "lever", "ashby", "workable", "smartrecruiters", "telegram"}
+CUSTOM_ADAPTERS: dict[str, SourceAdapter] = {"greenhouse": GreenhouseAdapter(), "lever": LeverAdapter(), "ashby": AshbyAdapter(), "workable": WorkableAdapter(), "smartrecruiters": SmartRecruitersAdapter(), "telegram": TelegramSourceAdapter()}
 
 
 def detect_custom_type(url: str) -> str | None:
     host = (urlparse(url).hostname or "").lower()
     for source_type in SUPPORTED_TYPES:
-        if source_type in host:
+        if source_type in host or source_type == "telegram" and host in {"t.me", "telegram.me", "www.telegram.me"}:
             return source_type
     return None
 
