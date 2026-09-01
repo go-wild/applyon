@@ -7,7 +7,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost/test")
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from app.agent import AgentLimits, AgentSearchLoop
-from app.main import _sanitize_agent_plan
+from app.main import _role_evidence_priority, _sanitize_agent_plan, builtin_source_status, source_registry
 
 
 def run_agent(plan, follow_up, jobs, evaluate, *, limits=None, save=None):
@@ -89,6 +89,34 @@ class AgentSearchTests(unittest.TestCase):
             ["remotive"], 8,
         )
         self.assertEqual([item["role"] for item in result], ["Project Manager"])
+
+    def test_role_priority_uses_full_verified_work_evidence(self):
+        candidate = {"profile": {
+            "roles": ["Project / Operations Coordinator"],
+            "industries": ["Crypto"],
+            "work_experience": [{"title": "Operations Coordinator", "responsibilities": [
+                "Managed procurement, suppliers, logistics and order processing",
+                "Built workflow automation and coordinated projects",
+            ]}],
+        }}
+        result = _role_evidence_priority(candidate, {"target_roles": ["Project Manager"]})
+        labels = [item["role_family"] for item in result]
+        self.assertIn("Project Manager", labels)
+        self.assertIn("Operations Coordinator", labels)
+        self.assertNotIn("Crypto", labels)
+
+    def test_web_query_gets_job_intent(self):
+        result = _sanitize_agent_plan(
+            {"hypotheses": [{"source": "web_search", "role": "Project Manager", "query": "remote Vietnam"}]},
+            {"profile": {"roles": ["Project Manager"]}},
+            {"target_roles": ["Project Manager"], "remote_only": True},
+            ["web_search"], 8,
+        )
+        self.assertIn("jobs", result[0]["query"])
+
+    def test_unsupported_builtin_is_not_active(self):
+        self.assertEqual(builtin_source_status(source_registry.builtin("djinni").adapter), "NEEDS_ADAPTER")
+        self.assertEqual(builtin_source_status(source_registry.builtin("getmatch").adapter), "NEEDS_ADAPTER")
 
 
 if __name__ == "__main__":

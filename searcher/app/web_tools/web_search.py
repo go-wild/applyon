@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 from typing import Any
@@ -26,6 +27,41 @@ def _normalize_item(item: dict[str, Any], backend: str) -> dict[str, Any]:
     }
 
 
+def _parse_exa_payload(raw: Any, backend: str) -> list[dict[str, Any]]:
+    rows = raw.get("results", raw.get("items", [])) if isinstance(raw, dict) else raw
+    if isinstance(rows, list) and rows:
+        return [_normalize_item(row, backend) for row in rows if isinstance(row, dict)]
+    content = raw.get("content", []) if isinstance(raw, dict) else []
+    text = "\n".join(str(item.get("text") or "") for item in content if isinstance(item, dict))
+    parsed: list[dict[str, Any]] = []
+    for block in re.split(r"(?=Title:\s*)", text):
+        title = re.search(r"Title:\s*(.+)", block)
+        url = re.search(r"URL:\s*(https?://\S+)", block)
+        if not title or not url:
+            continue
+        highlights = re.search(r"Highlights:\s*(.*?)(?=\n\s*---\s*|\Z)", block, re.S)
+        parsed.append(_normalize_item({"title": title.group(1).strip(), "url": url.group(1).strip(),
+                                       "snippet": (highlights.group(1).strip() if highlights else block)[:1200],
+                                       "relevance": len(parsed) + 1}, backend))
+    return parsed
+
+
+def _query_with_filters(query: str, filters: dict[str, Any] | None) -> str:
+    parts = [str(query or "").strip()]
+    filters = filters or {}
+    if filters.get("remote_only"):
+        parts.append("remote")
+    locations = filters.get("geography") or filters.get("locations") or []
+    if locations:
+        parts.append("(" + " OR ".join(str(item) for item in locations[:3]) + ")")
+    if filters.get("salary_min") is not None:
+        parts.append(f"salary {filters['salary_min']}")
+    languages = filters.get("language") or filters.get("languages") or []
+    if languages:
+        parts.append("(" + " OR ".join(str(item) for item in languages[:2]) + ")")
+    return " ".join(item for item in parts if item)
+
+
 class ExaMcpBackend:
     name = "exa_mcp"
     capabilities = frozenset({"web_search"})
@@ -37,20 +73,21 @@ class ExaMcpBackend:
     def execute(self, tool: str, **kwargs: Any) -> ToolResult:
         if tool != "web_search":
             return ToolResult(tool, "UNAVAILABLE", error="Exa backend does not support this tool")
-        check = exa_health()
-        if check.status != "ready":
-            return ToolResult(tool, "UNAVAILABLE", error=check.message)
+        check_status, check_message = self.health()
+        if check_status != "ready":
+            return ToolResult(tool, "UNAVAILABLE", error=check_message)
         command = shlex.split(os.environ.get("EXA_MCP_COMMAND", "mcporter"))
-        command += ["call", os.environ.get("EXA_MCP_TOOL", "exa.web_search"), "--json"]
-        payload = json.dumps({"query": kwargs.get("query", ""), "filters": kwargs.get("filters") or {}}, ensure_ascii=False)
+        server = os.environ.get("EXA_MCP_SERVER", "exa")
+        configured_tool = os.environ.get("EXA_MCP_TOOL", "web_search_exa")
+        target = configured_tool if configured_tool.startswith("http") else f"{server}.{configured_tool}"
+        command += ["call", target, "--args", json.dumps({"query": _query_with_filters(kwargs.get("query", ""), kwargs.get("filters")), "numResults": kwargs.get("limit", 10)}, ensure_ascii=False), "--output", "json"]
         try:
-            completed = subprocess.run(command + [payload], capture_output=True, text=True,
+            completed = subprocess.run(command, capture_output=True, text=True,
                                        timeout=float(os.environ.get("SEARCH_WEB_TIMEOUT", "20")), check=False)
             if completed.returncode != 0:
                 return ToolResult(tool, "ERROR", error=(completed.stderr or "MCP search failed")[:500])
             raw = json.loads(completed.stdout or "{}")
-            rows = raw.get("results", raw.get("items", raw if isinstance(raw, list) else []))
-            return ToolResult(tool, "OK", [_normalize_item(row, self.name) for row in rows if isinstance(row, dict)])
+            return ToolResult(tool, "OK", _parse_exa_payload(raw, self.name))
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             return ToolResult(tool, "ERROR", error=f"{type(exc).__name__}: {exc}")
 

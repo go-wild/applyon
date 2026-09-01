@@ -278,11 +278,16 @@ def selected_sources(candidate_id: int) -> list[dict]:
         for name in enabled_builtin:
             source = source_registry.builtin(str(name))
             if source:
-                result.append({"name": source.name, "adapter": source.adapter, "status": "ACTIVE"})
+                status = builtin_source_status(source.adapter)
+                result.append({"name": source.name, "adapter": source.adapter, "status": status})
     if mode in {"CUSTOM", "MIXED"}:
         for source_id, url, _enabled, status, detected_type, last_error in custom:
             result.append({"name": f"custom:{source_id}", "adapter": source_registry.custom(url), "status": status, "url": url, "detected_type": detected_type, "last_error": last_error, "source_id": source_id})
     return result
+
+
+def builtin_source_status(adapter: SourceAdapter) -> str:
+    return "NEEDS_ADAPTER" if isinstance(adapter, UnsupportedBuiltinAdapter) else "ACTIVE"
 
 
 def get_candidate(candidate_id: int) -> dict:
@@ -535,6 +540,45 @@ def _verified_search_vocabulary(candidate: dict, strategy: dict) -> set[str]:
     return _agent_query_tokens(" ".join(str(value) for value in values))
 
 
+def _role_evidence_priority(candidate: dict, strategy: dict) -> list[dict[str, Any]]:
+    """Summarize role evidence; industry labels alone never define the role."""
+    profile = candidate.get("profile") or {}
+    scores: dict[str, int] = {}
+
+    def add(role: object, score: int) -> None:
+        key = str(role or "").strip()
+        if key:
+            scores[key] = scores.get(key, 0) + score
+
+    for role in strategy.get("target_roles") or []:
+        add(role, 10)
+    for role in profile.get("roles") or []:
+        add(role, 6)
+    experience = [item for item in profile.get("work_experience") or [] if isinstance(item, dict)]
+    for item in experience:
+        add(item.get("title"), 5)
+
+    evidence = " ".join(str(value or "") for value in [
+        *(profile.get("skills") or []),
+        *(profile.get("tools") or []),
+        *(item.get("title") or "" for item in experience),
+        *(responsibility for item in experience for responsibility in item.get("responsibilities") or []),
+    ]).lower()
+    families = {
+        "Project / Delivery Coordination": ("project", "coordinate", "timeline", "deliverable", "stakeholder"),
+        "Operations Coordination": ("operation", "procurement", "supplier", "logistics", "order", "dispatch", "vendor"),
+        "Workflow / Process Operations": ("workflow", "process", "automation", "api", "webhook", "task", "improvement"),
+        "E-commerce / Marketplace Operations": ("e-commerce", "marketplace", "ozon", "fulfillment", "product listing"),
+        "Client / Service Operations": ("service", "customer", "client", "support", "contractor"),
+    }
+    for family, markers in families.items():
+        weight = sum(evidence.count(marker) for marker in markers)
+        if weight:
+            add(family, min(8, weight))
+    return [{"role_family": role, "evidence_weight": weight}
+            for role, weight in sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:12]]
+
+
 def _fallback_agent_plan(strategy: dict, source_names: list[str], limit: int) -> list[dict]:
     """Safe plan used when the planner is unavailable or returns invalid JSON."""
     roles = []
@@ -581,6 +625,10 @@ def _sanitize_agent_plan(raw: dict, candidate: dict, strategy: dict, source_name
             continue
         if source == "read_web_page" and not role:
             role = "web page"
+        if source in {"web_search", "discover_company", "search_company_careers"}:
+            intent_terms = ("job", "jobs", "career", "careers", "hiring", "vacancy", "vacancies", "position", "role")
+            if not any(term in query.lower() for term in intent_terms):
+                query = f"{query} jobs careers".strip()
         role_tokens = _agent_query_tokens(role)
         if source not in AGENT_WEB_SOURCES and vocabulary and not role_tokens.intersection(vocabulary):
             continue
@@ -630,6 +678,7 @@ Never invent a skill, job history, location, language, salary or authorization.
 Choose among the provided sources. Prefer precise role searches, then adjacent/transferable roles grounded in verified responsibilities, skills and industries.
 The previous result is evidence, not just a count. If it is weak, change at least two of source, role, query formulation and filters; do not repeat the previous hypothesis.
 Use company_careers when job boards are weak. Telegram is BLOCKED and must not be retried as if it were available.
+For web_search, discover_company and search_company_careers, every query must have clear job intent (jobs, careers, hiring, vacancy or position). Never search people or profiles. Add remote, geography or salary constraints when useful, but do not make one industry/domain the candidate's identity: rank role families by the amount of verified responsibilities, skills and experience. Industries are secondary context unless explicitly stated as the target. Prefer several distinct role families before repeating one domain.
 Filters must be explicit and truthful. Unknown vacancy data must remain eligible; reject only explicit conflicts.
 Return JSON only: {{\"hypotheses\":[{{\"source\":\"...\",\"role\":\"...\",\"branch\":\"target|adjacent|broader\",\"query\":\"...\",\"filters\":{{}}}}]}}.
 Maximum hypotheses: {AGENT_MAX_QUERIES}.
@@ -639,6 +688,7 @@ SEARCH STRATEGY: {json.dumps(strategy, ensure_ascii=False)}
 PROFILE: {json.dumps(candidate.get('profile') or {}, ensure_ascii=False)}
 PREFERENCES: {json.dumps(candidate.get('preferences') or {}, ensure_ascii=False)}
 VERIFIED FACTS: {json.dumps(candidate.get('verified_facts') or [], ensure_ascii=False)}
+ROLE EVIDENCE PRIORITY: {json.dumps(_role_evidence_priority(candidate, strategy), ensure_ascii=False)}
 PREVIOUS RESULT: {json.dumps(feedback or {}, ensure_ascii=False)}
 """
     try:
@@ -1337,7 +1387,7 @@ def _process_run_legacy(run_id: int, candidate_id: int, candidate: dict | None =
 def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
     strategy = candidate.get("search_strategy") or build_search_strategy(candidate)
     sources = selected_sources(candidate_id)
-    source_map = {item["name"]: item for item in sources if item.get("adapter")}
+    source_map = {item["name"]: item for item in sources if item.get("adapter") and item.get("status") == "ACTIVE"}
     source_cache: dict[str, list[dict]] = {}
     web_router = ToolRouter(
         ToolRegistry([ExaMcpBackend(), ConfiguredSearchBackend(), JinaReaderBackend()]),
@@ -1435,6 +1485,7 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
             source_metrics = stats["sources"][source_name]
             source_metrics["raw_fetched"] += len(result.items)
             source_metrics["fetched"] += len(jobs)
+            stats["fetched"] += len(jobs)
             branch_id = f"web:{hypothesis.get('branch') or 'target'}:{query}"
             source_metrics["branches"].setdefault(branch_id, {"role": hypothesis.get("role"), "level": hypothesis.get("branch", "target"), "query": query, "fetched_count": len(jobs), "passed_count": 0, "show_count": 0})
             return {"source": source_name, "query": query, "filters": hypothesis.get("filters", {}),

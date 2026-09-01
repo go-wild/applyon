@@ -11,7 +11,7 @@ from app.web_tools import ToolRegistry, ToolRouter
 from app.web_tools.careers_search import detect_ats, search_company_careers
 from app.web_tools.interfaces import ToolResult
 from app.web_tools.web_reader import JinaReaderBackend, validate_public_url
-from app.web_tools.web_search import ConfiguredSearchBackend
+from app.web_tools.web_search import ConfiguredSearchBackend, ExaMcpBackend, _query_with_filters
 from app.agent import AgentLimits, AgentSearchLoop
 
 
@@ -95,6 +95,25 @@ class WebToolsTests(unittest.TestCase):
         with patch.dict(os.environ, {"WEB_SEARCH_FALLBACK_URL": ""}, clear=False):
             result = ConfiguredSearchBackend().execute("web_search", query="test")
         self.assertEqual(result.status, "UNAVAILABLE")
+
+    def test_exa_mcp_payload_is_normalized(self):
+        payload = {"content": [{"type": "text", "text": "Title: Remote Project Coordinator\nURL: https://example.com/job\nHighlights:\nRemote job in Vietnam"}]}
+        completed = type("Completed", (), {"returncode": 0, "stdout": __import__("json").dumps(payload), "stderr": ""})()
+        with patch.object(ExaMcpBackend, "health", return_value=("ready", "ok")), \
+             patch("app.web_tools.web_search.subprocess.run", return_value=completed):
+            result = ExaMcpBackend().execute("web_search", query="Project Coordinator jobs")
+        self.assertEqual(result.status, "OK")
+        self.assertEqual(result.items[0]["title"], "Remote Project Coordinator")
+        self.assertEqual(result.items[0]["url"], "https://example.com/job")
+
+    def test_exa_query_applies_explicit_filters(self):
+        query = _query_with_filters("Project Coordinator jobs", {
+            "remote_only": True, "geography": ["Vietnam"], "salary_min": 800, "language": ["English B1"],
+        })
+        self.assertIn("remote", query)
+        self.assertIn("Vietnam", query)
+        self.assertIn("800", query)
+        self.assertIn("English B1", query)
 
     def test_agent_can_move_from_source_to_web_to_company_careers(self):
         plan = [
