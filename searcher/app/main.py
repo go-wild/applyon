@@ -800,7 +800,9 @@ def dedupe_jobs(jobs: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
 def cheap_priority_score(candidate: dict, job: dict) -> int:
     """Deterministic ordering hint; it never changes AI or feed decisions."""
     preferences = candidate.get("preferences") or {}
-    target_text = _preference_text(preferences, ("target_roles", "roles", "desired_roles"))
+    strategy = candidate.get("search_strategy") or {}
+    target_text = " ".join(strategy.get("target_roles") or []) or _preference_text(preferences, ("target_roles", "roles", "desired_roles"))
+    target_text += " " + " ".join(strategy.get("positive_keywords") or [])
     title = str(job.get("title") or "").lower()
     score = 40
     target_tokens = {token for token in re.findall(r"[a-zа-яё]{4,}", target_text) if token not in {"manager", "role", "roles"}}
@@ -913,12 +915,14 @@ def process_run(run_id: int, candidate_id: int):
         all_jobs = []
         strategy = candidate.get("search_strategy") or build_search_strategy(candidate)
         query_levels = build_search_query_levels(strategy, SEARCH_MAX_QUERIES) or [("broader", [{"branch": "broader", "role": "", "query": ""}])]
+        pool_seen_keys: set[str] = set()
         for source in selected_sources(candidate_id):
             name = source["name"]
-            stats["sources"][name] = {"status": source["status"], "url": source.get("url"), "detected_type": source.get("detected_type"), "fetched": 0, "passed_prefilter": 0, "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}}
+            stats["sources"][name] = {"status": source["status"], "url": source.get("url"), "detected_type": source.get("detected_type"), "raw_fetched": 0, "fetched": 0, "passed_prefilter": 0, "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}}
             if not source.get("adapter"):
                 continue
             source_cache = None
+            source_seen_keys: set[str] = set()
             source_level_jobs: list[dict] = []
             for level, level_queries in query_levels:
               for query in level_queries:
@@ -926,20 +930,37 @@ def process_run(run_id: int, candidate_id: int):
                 branch = stats["sources"][name]["branches"].setdefault(branch_id, {"role": query["role"], "level": query["branch"], "query": query["query"], "fetched_count": 0, "passed_count": 0, "show_count": 0})
                 try:
                     supports_queries = bool(getattr(source["adapter"], "supports_queries", False))
+                    fetched_now = False
                     if not supports_queries and source_cache is not None:
                         source_jobs = source_cache
                     else:
                         source_jobs = source["adapter"].fetch(source.get("url"), query=query["query"]) if supports_queries else source["adapter"].fetch(source.get("url"))
+                        fetched_now = True
                         if not supports_queries:
                             source_cache = source_jobs
                         if source.get("source_id"):
                             update_custom_source_status(source["source_id"], "ACTIVE")
-                    filtered_jobs = source_jobs if supports_queries else [job for job in source_jobs if query_matches_job(job, query)]
-                    branch["fetched_count"] = len(filtered_jobs)
-                    stats["sources"][name]["fetched"] += len(filtered_jobs)
-                    all_jobs.extend((job, name, branch_id) for job in filtered_jobs)
+                    if fetched_now:
+                        stats["sources"][name]["raw_fetched"] += len(source_jobs)
+                    filtered_jobs = [job for job in source_jobs if query_matches_job(job, query)]
+                    unique_jobs = []
+                    for job in filtered_jobs:
+                        if vacancy_dedupe_keys(job).intersection(source_seen_keys):
+                            continue
+                        source_seen_keys.update(vacancy_dedupe_keys(job))
+                        unique_jobs.append(job)
+                    branch["fetched_count"] = len(unique_jobs)
+                    stats["sources"][name]["fetched"] += len(unique_jobs)
+                    new_pool_jobs = []
+                    for job in unique_jobs:
+                        job_keys = vacancy_dedupe_keys(job)
+                        if job_keys.intersection(pool_seen_keys):
+                            continue
+                        pool_seen_keys.update(job_keys)
+                        new_pool_jobs.append(job)
+                    all_jobs.extend((job, name, branch_id) for job in new_pool_jobs)
                     stats["fetched"] = len(all_jobs)
-                    source_level_jobs.extend(filtered_jobs)
+                    source_level_jobs.extend(unique_jobs)
                     update_run_progress(run_id, stats)
                 except UnsupportedStructureError as exc:
                     if source.get("source_id"):

@@ -1,6 +1,6 @@
 import unittest
 
-from app.strategy import build_search_queries, build_search_strategy, hard_strategy_filter
+from app.strategy import build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
 
 
 class StrategyTests(unittest.TestCase):
@@ -32,6 +32,26 @@ class StrategyTests(unittest.TestCase):
         strategy = {"target_roles": ["Target"], "adjacent_roles": ["Adjacent"], "broader_roles": ["Broader"]}
         queries = build_search_queries(strategy, max_queries=3)
         self.assertEqual([item["role"] for item in queries], ["Target", "Adjacent", "Broader"])
+
+    def test_real_preferences_do_not_turn_yes_into_a_role(self):
+        strategy = build_search_strategy({
+            "profile": {"languages": [{"language": "English", "level": "B1"}]},
+            "preferences": {
+                "target_roles": "Project manager, operation manager, assistant",
+                "adjacent_roles": "да",
+                "work_geography": "любые страны",
+            },
+            "verified_facts": [],
+        })
+        self.assertEqual(strategy["adjacent_roles"], [])
+        self.assertEqual(strategy["allowed_locations"], [])
+        self.assertEqual(strategy["languages"], ["English"])
+
+    def test_role_query_requires_all_role_concepts_in_title(self):
+        query = {"role": "Project Manager"}
+        self.assertTrue(query_matches_job({"title": "Senior Project Manager", "description": ""}, query))
+        self.assertFalse(query_matches_job({"title": "Sales Manager", "description": "Project coordination"}, query))
+        self.assertFalse(query_matches_job({"title": "Operations Manager", "description": ""}, query))
 
 
 if __name__ == "__main__":

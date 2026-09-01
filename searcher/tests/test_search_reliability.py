@@ -149,6 +149,21 @@ class SearchReliabilityTests(unittest.TestCase):
             main.process_run(12, 1)
         self.assertGreater(maximum, 1)
 
+    def test_common_feed_is_fetched_once_and_duplicates_do_not_reach_ai(self):
+        job = {"source": "test", "external_id": "1", "title": "Project Manager", "location": "Remote"}
+        source = {"name": "test", "status": "ACTIVE", "adapter": SimpleNamespace(fetch=lambda _url: [job, job])}
+        analyze = Mock(return_value={"decision": "SKIP", "match_score": 70})
+        progress = Mock()
+        with patch.object(main, "get_candidate", return_value={"id": 1, "profile": {}, "preferences": {}, "verified_facts": [], "search_strategy": {"target_roles": ["Project Manager"]}}), \
+             patch.object(main, "selected_sources", return_value=[source]), patch.object(main, "update_run_progress", progress), \
+             patch.object(main, "prefilter_vacancy", return_value={"decision": "PASS_TO_AI"}), \
+             patch.object(main, "upsert_vacancy", return_value=(1, True)), patch.object(main, "existing_match", return_value=False), \
+             patch.object(main, "analyze_match", analyze), patch.object(main, "save_match"), patch.object(main, "feed_eligible", return_value=False):
+            main.process_run(14, 1)
+        analyze.assert_called_once()
+        final_stats = progress.call_args.args[1]
+        self.assertEqual(final_stats["fetched"], 1)
+
     def test_source_failure_does_not_stop_other_sources(self):
         good_job = {"source": "good", "external_id": "1", "title": "Good"}
         sources = [

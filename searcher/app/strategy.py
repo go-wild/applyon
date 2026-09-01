@@ -13,10 +13,29 @@ def _as_list(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
+        result = []
+        for item in value:
+            if isinstance(item, dict):
+                item = item.get("language") or item.get("name") or item.get("value") or item.get("title")
+            item = str(item or "").strip()
+            if item:
+                result.append(item)
+        return result
     if isinstance(value, dict):
         return [str(key).strip() for key, enabled in value.items() if enabled and str(key).strip()]
     return [item.strip() for item in re.split(r"[,;\n|]", str(value)) if item.strip()]
+
+
+def _role_list(value: Any) -> list[str]:
+    """Parse role lists without treating yes/no answers as role names."""
+    affirmative = {"да", "yes", "true", "1", "no", "нет", "false", "0"}
+    return [item for item in _as_list(value) if item.lower() not in affirmative]
+
+
+def _locations(value: Any) -> list[str]:
+    values = _as_list(value)
+    unrestricted = {"любые страны", "any country", "anywhere", "global", "worldwide"}
+    return [] if any(item.lower() in unrestricted for item in values) else values
 
 
 def _first(source: dict, keys: tuple[str, ...], default: Any = None) -> Any:
@@ -44,19 +63,19 @@ def build_search_strategy(candidate: dict) -> dict:
         languages = [item.get("value") for item in facts if str(item.get("key") or "").lower() in {"language", "languages"}]
 
     strategy = {
-        "target_roles": _as_list(_first(explicit, ("target_roles", "desired_roles", "roles"), [])),
-        "adjacent_roles": _as_list(_first(explicit, ("adjacent_roles", "related_roles"), [])),
+        "target_roles": _role_list(_first(explicit, ("target_roles", "desired_roles", "roles"), [])),
+        "adjacent_roles": _role_list(_first(explicit, ("adjacent_roles", "related_roles"), [])),
         "excluded_roles": _as_list(_first(explicit, ("excluded_roles", "prohibited_roles", "excluded_categories"), [])),
         "industries": _as_list(_first(explicit, ("industries", "preferred_industries"), [])),
         "preferred_domains": _as_list(_first(explicit, ("preferred_domains", "domains"), [])),
         "remote_only": _as_bool(_first(explicit, ("remote_only",), False)) or any(token in str(_first(explicit, ("work_format", "work_mode", "remote"), "")).lower() for token in ("remote only", "только удал", "fully remote", "100% remote")),
-        "allowed_locations": _as_list(_first(explicit, ("allowed_locations", "locations", "geography", "countries"), [])),
+        "allowed_locations": _locations(_first(explicit, ("allowed_locations", "locations", "geography", "work_geography", "countries"), [])),
         "seniority": str(_first(explicit, ("seniority", "level"), "") or "").strip(),
         "languages": _as_list(languages),
         "positive_keywords": _as_list(_first(explicit, ("positive_keywords", "keywords", "must_have_keywords"), [])),
         "negative_keywords": _as_list(_first(explicit, ("negative_keywords",), [])),
         "salary_constraints": _first(explicit, ("salary_constraints", "salary", "minimum_salary"), None),
-        "broader_roles": _as_list(_first(explicit, ("broader_roles", "transferable_roles"), [])),
+        "broader_roles": _role_list(_first(explicit, ("broader_roles", "transferable_roles"), [])),
     }
     return strategy
 
@@ -105,9 +124,21 @@ def query_matches_job(job: dict, query: dict) -> bool:
     role = str(query.get("role") or "").lower().strip()
     if not role:
         return True
+    title = str(job.get("title") or "").lower()
     text = " ".join(str(job.get(key) or "") for key in ("title", "description", "location")).lower()
     tokens = [token for token in re.findall(r"[a-zа-яё0-9]+", role) if len(token) >= 3]
-    return bool(tokens) and any(token in text for token in tokens)
+    if not tokens:
+        return False
+    # Role queries are matched as a phrase-like AND: "project manager" must
+    # contain both concepts. Prefer the title; use full text only when title
+    # is unavailable in a source payload.
+    haystack = title or text
+    haystack_tokens = set(re.findall(r"[a-zа-яё0-9]+", haystack))
+    return all(token in haystack_tokens or any(
+        candidate.startswith(token[:5]) or token.startswith(candidate[:5])
+        for candidate in haystack_tokens
+        if len(candidate) >= 5
+    ) for token in tokens)
 
 
 def hard_strategy_filter(strategy: dict, job: dict) -> tuple[bool, str | None]:
