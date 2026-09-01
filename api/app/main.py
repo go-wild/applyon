@@ -174,8 +174,9 @@ def profile(x_telegram_init_data: str | None = Header(None), x_dev_candidate_id:
     cid = candidate(x_telegram_init_data, x_dev_candidate_id)
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute('SELECT id,full_name,profile_json,search_preferences FROM candidate_profiles WHERE id=%s', (cid,)); row = cur.fetchone()
+        cur.execute('SELECT strategy_json FROM candidate_search_strategies WHERE candidate_id=%s', (cid,)); strategy = cur.fetchone()
     if not row: raise HTTPException(404, 'Profile not found')
-    return {'candidate_id': row[0], 'full_name': row[1], 'profile': row[2] or {}, 'preferences': row[3] or {}}
+    return {'candidate_id': row[0], 'full_name': row[1], 'profile': row[2] or {}, 'preferences': row[3] or {}, 'search_strategy': strategy[0] if strategy else None}
 
 def source_settings_payload(candidate_id: int):
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:

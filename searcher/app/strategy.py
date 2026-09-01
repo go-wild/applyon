@@ -1,0 +1,128 @@
+import re
+from typing import Any
+
+
+SEARCH_STRATEGY_KEYS = (
+    "target_roles", "adjacent_roles", "excluded_roles", "industries", "preferred_domains",
+    "remote_only", "allowed_locations", "seniority", "languages", "positive_keywords",
+    "negative_keywords", "salary_constraints", "broader_roles",
+)
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if isinstance(value, dict):
+        return [str(key).strip() for key, enabled in value.items() if enabled and str(key).strip()]
+    return [item.strip() for item in re.split(r"[,;\n|]", str(value)) if item.strip()]
+
+
+def _first(source: dict, keys: tuple[str, ...], default: Any = None) -> Any:
+    for key in keys:
+        if key in source and source[key] not in (None, "", []):
+            return source[key]
+    return default
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "да", "remote only", "только удалённая"}
+
+
+def build_search_strategy(candidate: dict) -> dict:
+    """Build only from explicit profile/preferences/facts; never infer candidate claims."""
+    profile = candidate.get("profile") or {}
+    preferences = candidate.get("preferences") or {}
+    facts = candidate.get("verified_facts") or []
+    explicit = {**profile, **preferences}
+
+    languages = _first(explicit, ("languages", "required_languages", "language"), [])
+    if not languages:
+        languages = [item.get("value") for item in facts if str(item.get("key") or "").lower() in {"language", "languages"}]
+
+    strategy = {
+        "target_roles": _as_list(_first(explicit, ("target_roles", "desired_roles", "roles"), [])),
+        "adjacent_roles": _as_list(_first(explicit, ("adjacent_roles", "related_roles"), [])),
+        "excluded_roles": _as_list(_first(explicit, ("excluded_roles", "prohibited_roles", "excluded_categories"), [])),
+        "industries": _as_list(_first(explicit, ("industries", "preferred_industries"), [])),
+        "preferred_domains": _as_list(_first(explicit, ("preferred_domains", "domains"), [])),
+        "remote_only": _as_bool(_first(explicit, ("remote_only",), False)) or any(token in str(_first(explicit, ("work_format", "work_mode", "remote"), "")).lower() for token in ("remote only", "только удал", "fully remote", "100% remote")),
+        "allowed_locations": _as_list(_first(explicit, ("allowed_locations", "locations", "geography", "countries"), [])),
+        "seniority": str(_first(explicit, ("seniority", "level"), "") or "").strip(),
+        "languages": _as_list(languages),
+        "positive_keywords": _as_list(_first(explicit, ("positive_keywords", "keywords", "must_have_keywords"), [])),
+        "negative_keywords": _as_list(_first(explicit, ("negative_keywords",), [])),
+        "salary_constraints": _first(explicit, ("salary_constraints", "salary", "minimum_salary"), None),
+        "broader_roles": _as_list(_first(explicit, ("broader_roles", "transferable_roles"), [])),
+    }
+    return strategy
+
+
+def _constraint_suffix(strategy: dict) -> str:
+    parts = []
+    if strategy.get("remote_only"):
+        parts.append("remote")
+    if strategy.get("allowed_locations"):
+        parts.append("(" + " OR ".join(strategy["allowed_locations"][:3]) + ")")
+    if strategy.get("languages"):
+        parts.append("(" + " OR ".join(strategy["languages"][:2]) + ")")
+    return " ".join(parts)
+
+
+def build_search_queries(strategy: dict, max_queries: int = 8) -> list[dict]:
+    return [query for _level, queries in build_search_query_levels(strategy, max_queries) for query in queries]
+
+
+def build_search_query_levels(strategy: dict, max_queries: int = 8) -> list[tuple[str, list[dict]]]:
+    queries: list[dict] = []
+    suffix = _constraint_suffix(strategy)
+    branches = (
+        ("target", strategy.get("target_roles") or []),
+        ("adjacent", strategy.get("adjacent_roles") or []),
+        ("broader", strategy.get("broader_roles") or []),
+    )
+    levels: list[tuple[str, list[dict]]] = []
+    remaining = max_queries
+    for level, roles in branches:
+        level_queries: list[dict] = []
+        for role in roles:
+            query = " ".join(part for part in (role, suffix) if part).strip()
+            level_queries.append({"branch": level, "role": role, "query": query})
+            if len(level_queries) >= remaining:
+                break
+        if level_queries:
+            levels.append((level, level_queries))
+            remaining -= len(level_queries)
+        if remaining <= 0:
+            break
+    return levels
+
+
+def query_matches_job(job: dict, query: dict) -> bool:
+    role = str(query.get("role") or "").lower().strip()
+    if not role:
+        return True
+    text = " ".join(str(job.get(key) or "") for key in ("title", "description", "location")).lower()
+    tokens = [token for token in re.findall(r"[a-zа-яё0-9]+", role) if len(token) >= 3]
+    return bool(tokens) and any(token in text for token in tokens)
+
+
+def hard_strategy_filter(strategy: dict, job: dict) -> tuple[bool, str | None]:
+    text = " ".join(str(job.get(key) or "") for key in ("title", "description", "location")).lower()
+    title = str(job.get("title") or "").lower()
+    if strategy.get("remote_only") and re.search(r"\b(onsite|on-site|hybrid|office-based|vor ort|vorort)\b", text):
+        return False, "ONSITE_CONFLICT"
+    for excluded in strategy.get("excluded_roles") or []:
+        if str(excluded).lower() in title:
+            return False, "EXCLUDED_ROLE"
+    for keyword in strategy.get("negative_keywords") or []:
+        if str(keyword).lower() in text:
+            return False, "NEGATIVE_KEYWORD"
+    allowed = [str(item).lower() for item in strategy.get("allowed_locations") or []]
+    location = str(job.get("location") or "").lower()
+    if allowed and location and not any(item in location for item in allowed) and re.search(r"\b(only|based in|required residence|must reside|только|проживани)\b", text):
+        return False, "GEO_RESTRICTION"
+    return True, None

@@ -32,9 +32,10 @@ class FunctionAdapter:
     name: str
     source_type: str
     fetcher: Callable[[], list[dict]]
+    supports_queries: bool = False
 
-    def fetch(self, url: str | None = None) -> list[dict]:
-        return self.fetcher()
+    def fetch(self, url: str | None = None, query: str | None = None) -> list[dict]:
+        return self.fetcher(query=query) if self.supports_queries else self.fetcher()
 
 
 @dataclass(frozen=True)

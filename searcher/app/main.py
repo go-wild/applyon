@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceBlockedError, SourceRegistry, UnsupportedBuiltinAdapter, UnsupportedStructureError, adapter_for_url, detect_custom_type
+from app.strategy import build_search_query_levels, build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -32,6 +33,8 @@ AI_RETRY_MAX_SECONDS = float(os.environ.get("SEARCH_AI_RETRY_MAX", "8"))
 STALE_RUN_TIMEOUT_SECONDS = float(os.environ.get("SEARCH_RUN_STALE_TIMEOUT", "900"))
 WATCHDOG_INTERVAL_SECONDS = float(os.environ.get("SEARCH_RUN_WATCHDOG_INTERVAL", "60"))
 AI_CONCURRENCY = max(1, int(os.environ.get("SEARCH_AI_CONCURRENCY", "4")))
+SEARCH_MAX_QUERIES = max(1, int(os.environ.get("SEARCH_MAX_QUERIES", "8")))
+SEARCH_MIN_RESULTS_PER_SOURCE = max(1, int(os.environ.get("SEARCH_MIN_RESULTS_PER_SOURCE", "5")))
 ACTIVE_BUILTIN_SOURCE_NAMES = ["remotive", "arbeitnow", "remoteok", "himalayas", "working_nomads", "we_work_remotely", "jobspresso"]
 
 app = FastAPI(title="ApplyOn Search Engine", version="0.2.0")
@@ -73,10 +76,13 @@ def fingerprint(job: dict) -> str:
     return hashlib.sha256(base.encode("utf-8", errors="ignore")).hexdigest()
 
 
-def fetch_remotive() -> list[dict]:
+def fetch_remotive(query: str | None = None) -> list[dict]:
     url = "https://remotive.com/api/remote-jobs"
     with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
-        r = client.get(url, params={"limit": MAX_JOBS_PER_SOURCE})
+        params = {"limit": MAX_JOBS_PER_SOURCE}
+        if query:
+            params["search"] = query
+        r = client.get(url, params=params)
         r.raise_for_status()
         data = r.json()
     jobs = []
@@ -142,9 +148,10 @@ def fetch_remoteok() -> list[dict]:
     return jobs[:MAX_JOBS_PER_SOURCE]
 
 
-def fetch_himalayas() -> list[dict]:
+def fetch_himalayas(query: str | None = None) -> list[dict]:
     with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as client:
-        response = client.get("https://himalayas.app/jobs/api", headers={"Accept": "application/json", "User-Agent": "ApplyOn/1.0"})
+        params = {"q": query} if query else None
+        response = client.get("https://himalayas.app/jobs/api", params=params, headers={"Accept": "application/json", "User-Agent": "ApplyOn/1.0"})
         response.raise_for_status()
         data = response.json()
     items = data.get("jobs") if isinstance(data, dict) else data
@@ -227,10 +234,10 @@ def fetch_nodesk() -> list[dict]:
 
 
 source_registry = SourceRegistry([
-    BuiltinSource("remotive", FunctionAdapter("remotive", "builtin", fetch_remotive)),
+    BuiltinSource("remotive", FunctionAdapter("remotive", "builtin", fetch_remotive, supports_queries=True)),
     BuiltinSource("arbeitnow", FunctionAdapter("arbeitnow", "builtin", fetch_arbeitnow)),
     BuiltinSource("remoteok", FunctionAdapter("remoteok", "builtin", fetch_remoteok)),
-    BuiltinSource("himalayas", FunctionAdapter("himalayas", "builtin", fetch_himalayas)),
+    BuiltinSource("himalayas", FunctionAdapter("himalayas", "builtin", fetch_himalayas, supports_queries=True)),
     BuiltinSource("working_nomads", FunctionAdapter("working_nomads", "builtin", fetch_working_nomads)),
     BuiltinSource("we_work_remotely", FunctionAdapter("we_work_remotely", "builtin", fetch_wwr)),
     BuiltinSource("jobspresso", FunctionAdapter("jobspresso", "builtin", fetch_jobspresso)),
@@ -263,13 +270,32 @@ def selected_sources(candidate_id: int) -> list[dict]:
 
 def get_candidate(candidate_id: int) -> dict:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
-        cur.execute("SELECT id, profile_json, search_preferences FROM candidate_profiles WHERE id=%s", (candidate_id,))
+        cur.execute("SELECT id, profile_json, search_preferences, updated_at FROM candidate_profiles WHERE id=%s", (candidate_id,))
         row = cur.fetchone()
         if not row:
             raise HTTPException(404, "candidate not found")
         cur.execute("SELECT fact_key, fact_value, confidence FROM verified_facts WHERE candidate_id=%s ORDER BY id", (candidate_id,))
         facts = [{"key": k, "value": v, "confidence": float(c) if c is not None else None} for k, v, c in cur.fetchall()]
-    return {"id": row[0], "profile": row[1] or {}, "preferences": row[2] or {}, "verified_facts": facts}
+        cur.execute("SELECT strategy_json, profile_updated_at FROM candidate_search_strategies WHERE candidate_id=%s", (candidate_id,))
+        strategy_row = cur.fetchone()
+    candidate = {"id": row[0], "profile": row[1] or {}, "preferences": row[2] or {}, "verified_facts": facts, "updated_at": row[3]}
+    if strategy_row and strategy_row[0] and (not row[3] or strategy_row[1] == row[3]):
+        candidate["search_strategy"] = strategy_row[0]
+    else:
+        candidate["search_strategy"] = build_search_strategy(candidate)
+        save_search_strategy(candidate_id, row[3], candidate["search_strategy"])
+    return candidate
+
+
+def save_search_strategy(candidate_id: int, profile_updated_at: Any, strategy: dict) -> None:
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO candidate_search_strategies(candidate_id,strategy_json,profile_updated_at)
+            VALUES(%s,%s::jsonb,%s)
+            ON CONFLICT(candidate_id) DO UPDATE SET strategy_json=EXCLUDED.strategy_json,
+                profile_updated_at=EXCLUDED.profile_updated_at, updated_at=NOW()
+        """, (candidate_id, json.dumps(strategy, ensure_ascii=False), profile_updated_at))
+        conn.commit()
 
 
 def list_ready_candidates() -> list[int]:
@@ -761,12 +787,13 @@ def vacancy_dedupe_keys(job: dict) -> set[str]:
 def dedupe_jobs(jobs: list[tuple[dict, str]]) -> list[tuple[dict, str]]:
     seen: set[str] = set()
     unique: list[tuple[dict, str]] = []
-    for job, source_name in jobs:
+    for item in jobs:
+        job, source_name = item[:2]
         keys = vacancy_dedupe_keys(job)
         if seen.intersection(keys):
             continue
         seen.update(keys)
-        unique.append((job, source_name))
+        unique.append(item)
     return unique
 
 
@@ -884,52 +911,79 @@ def process_run(run_id: int, candidate_id: int):
     try:
         candidate = get_candidate(candidate_id)
         all_jobs = []
+        strategy = candidate.get("search_strategy") or build_search_strategy(candidate)
+        query_levels = build_search_query_levels(strategy, SEARCH_MAX_QUERIES) or [("broader", [{"branch": "broader", "role": "", "query": ""}])]
         for source in selected_sources(candidate_id):
             name = source["name"]
-            stats["sources"][name] = {"status": source["status"], "url": source.get("url"), "detected_type": source.get("detected_type"), "fetched": 0, "passed_prefilter": 0, "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0}
+            stats["sources"][name] = {"status": source["status"], "url": source.get("url"), "detected_type": source.get("detected_type"), "fetched": 0, "passed_prefilter": 0, "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}}
             if not source.get("adapter"):
                 continue
-            try:
-                source_jobs = source["adapter"].fetch(source.get("url"))
-                if source.get("source_id"):
-                    update_custom_source_status(source["source_id"], "ACTIVE")
-                stats["sources"][name]["fetched"] = len(source_jobs)
-                all_jobs.extend((job, name) for job in source_jobs)
-                stats["fetched"] = len(all_jobs)
-                update_run_progress(run_id, stats)
-            except UnsupportedStructureError as exc:
-                if source.get("source_id"):
-                    update_custom_source_status(source["source_id"], "NEEDS_ADAPTER", str(exc))
-                stats["sources"][name]["status"] = "NEEDS_ADAPTER"
-                stats["sources"][name]["errors"] += 1
-                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
-                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
-            except SourceBlockedError as exc:
-                if source.get("source_id"):
-                    update_custom_source_status(source["source_id"], "BLOCKED", str(exc))
-                stats["sources"][name]["status"] = "BLOCKED"
-                stats["sources"][name]["errors"] += 1
-                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
-                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
-            except httpx.HTTPError as exc:
-                if source.get("source_id"):
-                    update_custom_source_status(source["source_id"], "ERROR", str(exc))
-                stats["sources"][name]["status"] = "ERROR"
-                stats["sources"][name]["errors"] += 1
-                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
-                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
-            except Exception as exc:
-                if source.get("source_id"):
-                    update_custom_source_status(source["source_id"], "ERROR", str(exc))
-                stats["sources"][name]["status"] = "ERROR"
-                stats["sources"][name]["errors"] += 1
-                stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
-                update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]))
+            source_cache = None
+            source_level_jobs: list[dict] = []
+            for level, level_queries in query_levels:
+              for query in level_queries:
+                branch_id = f"{query['branch']}:{query['role'] or 'feed'}"
+                branch = stats["sources"][name]["branches"].setdefault(branch_id, {"role": query["role"], "level": query["branch"], "query": query["query"], "fetched_count": 0, "passed_count": 0, "show_count": 0})
+                try:
+                    supports_queries = bool(getattr(source["adapter"], "supports_queries", False))
+                    if not supports_queries and source_cache is not None:
+                        source_jobs = source_cache
+                    else:
+                        source_jobs = source["adapter"].fetch(source.get("url"), query=query["query"]) if supports_queries else source["adapter"].fetch(source.get("url"))
+                        if not supports_queries:
+                            source_cache = source_jobs
+                        if source.get("source_id"):
+                            update_custom_source_status(source["source_id"], "ACTIVE")
+                    filtered_jobs = source_jobs if supports_queries else [job for job in source_jobs if query_matches_job(job, query)]
+                    branch["fetched_count"] = len(filtered_jobs)
+                    stats["sources"][name]["fetched"] += len(filtered_jobs)
+                    all_jobs.extend((job, name, branch_id) for job in filtered_jobs)
+                    stats["fetched"] = len(all_jobs)
+                    source_level_jobs.extend(filtered_jobs)
+                    update_run_progress(run_id, stats)
+                except UnsupportedStructureError as exc:
+                    if source.get("source_id"):
+                        update_custom_source_status(source["source_id"], "NEEDS_ADAPTER", str(exc))
+                    stats["sources"][name]["status"] = "NEEDS_ADAPTER"
+                    stats["sources"][name]["errors"] += 1
+                    stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                    break
+                except SourceBlockedError as exc:
+                    if source.get("source_id"):
+                        update_custom_source_status(source["source_id"], "BLOCKED", str(exc))
+                    stats["sources"][name]["status"] = "BLOCKED"
+                    stats["sources"][name]["errors"] += 1
+                    stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                    break
+                except httpx.HTTPError as exc:
+                    if source.get("source_id"):
+                        update_custom_source_status(source["source_id"], "ERROR", str(exc))
+                    stats["sources"][name]["status"] = "ERROR"
+                    stats["sources"][name]["errors"] += 1
+                    stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                    break
+                except Exception as exc:
+                    if source.get("source_id"):
+                        update_custom_source_status(source["source_id"], "ERROR", str(exc))
+                    stats["sources"][name]["status"] = "ERROR"
+                    stats["sources"][name]["errors"] += 1
+                    stats["errors"].append(f"{name}: {type(exc).__name__}: {exc}")
+                    break
+              if len(dedupe_jobs([(job, name) for job in source_level_jobs])) >= SEARCH_MIN_RESULTS_PER_SOURCE:
+                  break
+            update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
 
-        ai_queue: list[tuple[dict, str]] = []
-        for job, source_name in dedupe_jobs(all_jobs):
+        ai_queue: list[tuple[dict, str, str]] = []
+        for job, source_name, branch_id in dedupe_jobs(all_jobs):
             source_metrics = stats["sources"][source_name]
+            branch_metrics = source_metrics["branches"][branch_id]
             try:
+                allowed, _constraint_reason = hard_strategy_filter(strategy, job)
+                if not allowed:
+                    stats["prefiltered"] += 1
+                    source_metrics["prefiltered"] += 1
+                    update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
+                    continue
                 prefilter = prefilter_vacancy(candidate, job)
                 if prefilter["decision"] == "PREFILTER_SKIP":
                     stats["prefiltered"] += 1
@@ -937,12 +991,13 @@ def process_run(run_id: int, candidate_id: int):
                     update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
                     continue
                 source_metrics["passed_prefilter"] += 1
+                branch_metrics["passed_count"] += 1
                 vacancy_id, is_new = upsert_vacancy(job)
                 if is_new:
                     stats["new"] += 1
                 if not existing_match(candidate_id, vacancy_id):
                     job["_vacancy_id"] = vacancy_id
-                    ai_queue.append((job, source_name))
+                    ai_queue.append((job, source_name, branch_id))
             except Exception as exc:
                 source_metrics["errors"] += 1
                 stats["errors"].append(f"{job.get('source')}:{job.get('external_id')}: {type(exc).__name__}: {exc}")
@@ -950,10 +1005,11 @@ def process_run(run_id: int, candidate_id: int):
 
         ai_queue.sort(key=lambda item: cheap_priority_score(candidate, item[0]), reverse=True)
         with ThreadPoolExecutor(max_workers=AI_CONCURRENCY, thread_name_prefix="ai-match") as executor:
-            futures = {executor.submit(analyze_match, candidate, job): (job, source_name) for job, source_name in ai_queue}
+            futures = {executor.submit(analyze_match, candidate, job): (job, source_name, branch_id) for job, source_name, branch_id in ai_queue}
             for future in as_completed(futures):
-                job, source_name = futures[future]
+                job, source_name, branch_id = futures[future]
                 source_metrics = stats["sources"][source_name]
+                branch_metrics = source_metrics["branches"][branch_id]
                 try:
                     result = future.result()
                     save_match(candidate_id, job["_vacancy_id"], result)
@@ -963,6 +1019,7 @@ def process_run(run_id: int, candidate_id: int):
                     if feed_eligible(result):
                         stats["SHOW"] += 1
                         source_metrics["show"] += 1
+                        branch_metrics["show_count"] += 1
                 except Exception as exc:
                     source_metrics["errors"] += 1
                     stats["errors"].append(f"{job.get('source')}:{job.get('external_id')}: {type(exc).__name__}: {exc}")
