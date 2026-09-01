@@ -71,6 +71,16 @@ class WebToolsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_public_url("http://127.0.0.1:8000/api")
 
+    def test_internal_and_non_http_urls_are_rejected(self):
+        for url in ("http://192.168.1.1/", "http://service.internal/", "ftp://example.com/job"):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    validate_public_url(url)
+
+    def test_ipv6_loopback_is_rejected(self):
+        with self.assertRaises(ValueError):
+            validate_public_url("http://[::1]/job")
+
     def test_jina_failure_isolated(self):
         with patch.object(JinaReaderBackend, "health", return_value=("ready", "ok")), \
              patch("app.web_tools.web_reader.httpx.Client", side_effect=RuntimeError("network")):
