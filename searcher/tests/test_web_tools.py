@@ -57,6 +57,16 @@ class WebToolsTests(unittest.TestCase):
         router.web_search("candidate-b Compliance Coordinator")
         self.assertEqual(seen, ["candidate-a Project Coordinator", "candidate-b Compliance Coordinator"])
 
+    def test_router_exposes_only_healthy_tool_capabilities(self):
+        class UnhealthyBackend(FallbackBackend):
+            name = "unhealthy"
+
+            def health(self):
+                return "unavailable", "offline"
+
+        router = ToolRouter(ToolRegistry([UnhealthyBackend()]), retries=0)
+        self.assertEqual(router.available_tools(), set())
+
     def test_private_ip_is_rejected(self):
         with self.assertRaises(ValueError):
             validate_public_url("http://127.0.0.1:8000/api")

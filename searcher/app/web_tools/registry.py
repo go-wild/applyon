@@ -20,6 +20,9 @@ class ToolRegistry:
     def for_tool(self, tool: str) -> list[WebToolBackend]:
         return [backend for backend in self._backends.values() if tool in backend.capabilities]
 
+    def backends(self) -> list[WebToolBackend]:
+        return list(self._backends.values())
+
     def health(self) -> dict[str, dict[str, Any]]:
         result = {}
         for name, backend in self._backends.items():

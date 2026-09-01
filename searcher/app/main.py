@@ -1394,6 +1394,7 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         max_results=SEARCH_WEB_MAX_RESULTS,
         retries=SEARCH_WEB_RETRIES,
     )
+    available_web_tools = web_router.available_tools() if SEARCH_WEB_TOOLS_ENABLED else set()
     retrieved_keys: set[tuple[str, ...]] = set()
     local_errors: list[str] = []
     stats = {"fetched": 0, "new": 0, "prefiltered": 0, "analyzed": 0, "APPLY": 0, "SKIP": 0,
@@ -1411,7 +1412,12 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
             "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}})
     if SEARCH_WEB_TOOLS_ENABLED:
         for virtual_name in AGENT_WEB_SOURCES:
-            stats["sources"].setdefault(virtual_name, {"status": "AVAILABLE", "url": None,
+            tool_status = "ACTIVE" if (
+                virtual_name == "read_web_page" and "read_web_page" in available_web_tools
+                or virtual_name in {"web_search", "discover_company", "search_company_careers"}
+                and "web_search" in available_web_tools
+            ) else "UNAVAILABLE"
+            stats["sources"].setdefault(virtual_name, {"status": tool_status, "url": None,
                 "detected_type": "web_tool", "raw_fetched": 0, "fetched": 0, "passed_prefilter": 0,
                 "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}})
 
@@ -1426,7 +1432,12 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
 
     source_names = [*source_map, *AGENT_VIRTUAL_SOURCES]
     if SEARCH_WEB_TOOLS_ENABLED:
-        source_names.extend(AGENT_WEB_SOURCES)
+        if "web_search" in available_web_tools:
+            source_names.extend(["web_search", "discover_company"])
+            if source_map:
+                source_names.append("search_company_careers")
+        if "read_web_page" in available_web_tools:
+            source_names.append("read_web_page")
 
     def initial_plan() -> list[dict]:
         return plan_agent_hypotheses(candidate, strategy, source_names, run_id=run_id, candidate_id=candidate_id)

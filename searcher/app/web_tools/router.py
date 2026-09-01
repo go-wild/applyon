@@ -56,3 +56,15 @@ class ToolRouter:
 
     def search_company_careers(self, company_or_domain: str, fetch_adapter: Any) -> ToolResult:
         return search_company_careers(company_or_domain, self.discover_company, fetch_adapter)
+
+    def available_tools(self) -> set[str]:
+        """Return tools with at least one healthy backend."""
+        available: set[str] = set()
+        for backend in self.registry.backends():
+            try:
+                status, _ = backend.health()
+            except Exception:
+                continue
+            if status in {"ready", "ok"}:
+                available.update(backend.capabilities)
+        return available
