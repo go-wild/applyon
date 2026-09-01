@@ -34,6 +34,10 @@ AI_RETRY_MAX_SECONDS = float(os.environ.get("SEARCH_AI_RETRY_MAX", "8"))
 STALE_RUN_TIMEOUT_SECONDS = float(os.environ.get("SEARCH_RUN_STALE_TIMEOUT", "900"))
 WATCHDOG_INTERVAL_SECONDS = float(os.environ.get("SEARCH_RUN_WATCHDOG_INTERVAL", "60"))
 AI_CONCURRENCY = max(1, int(os.environ.get("SEARCH_AI_CONCURRENCY", "4")))
+try:
+    LLM_MODEL_PRICING = json.loads(os.environ.get("LLM_MODEL_PRICING", "{}"))
+except json.JSONDecodeError:
+    LLM_MODEL_PRICING = {}
 SEARCH_MAX_QUERIES = max(1, int(os.environ.get("SEARCH_MAX_QUERIES", "8")))
 SEARCH_MIN_RESULTS_PER_SOURCE = max(1, int(os.environ.get("SEARCH_MIN_RESULTS_PER_SOURCE", "5")))
 AGENT_ENABLED = os.environ.get("SEARCH_AGENT_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
@@ -379,16 +383,102 @@ def is_retryable_ai_error(exc: Exception) -> bool:
     return status_code == 429 or status_code is not None and 500 <= status_code <= 599
 
 
-def call_openrouter_with_retry(client: OpenAI, *, model: str, messages: list[dict[str, str]], temperature: float):
+def _usage_value(usage: Any, *names: str) -> int | None:
+    for name in names:
+        value = getattr(usage, name, None) if usage is not None else None
+        if value is None and isinstance(usage, dict):
+            value = usage.get(name)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _usage_tokens(response: Any) -> tuple[int | None, int | None, int | None]:
+    usage = getattr(response, "usage", None)
+    prompt = _usage_value(usage, "prompt_tokens", "input_tokens")
+    completion = _usage_value(usage, "completion_tokens", "output_tokens")
+    total = _usage_value(usage, "total_tokens")
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+    return prompt, completion, total
+
+
+def _model_price(model: str) -> tuple[float, float]:
+    value = LLM_MODEL_PRICING.get(model) or LLM_MODEL_PRICING.get("default") or {}
+    if not isinstance(value, dict):
+        return 0.0, 0.0
+    return float(value.get("input_per_1m", value.get("prompt_per_1m", 0)) or 0), float(value.get("output_per_1m", value.get("completion_per_1m", 0)) or 0)
+
+
+def _usage_cost(model: str, prompt_tokens: int | None, completion_tokens: int | None) -> float:
+    input_price, output_price = _model_price(model)
+    return ((prompt_tokens or 0) / 1_000_000 * input_price) + ((completion_tokens or 0) / 1_000_000 * output_price)
+
+
+def record_llm_usage(*, run_id: int | None, candidate_id: int | None, call_type: str, model: str,
+                     response: Any = None, latency_ms: int, outcome: str, retry_number: int,
+                     vacancy_id: int | None = None, source: str | None = None, query: str | None = None) -> None:
+    if run_id is None or candidate_id is None:
+        return
+    prompt_tokens, completion_tokens, total_tokens = _usage_tokens(response)
+    cost = _usage_cost(model, prompt_tokens, completion_tokens)
+    try:
+        with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO llm_usage_events
+                    (run_id,candidate_id,call_type,model,prompt_tokens,completion_tokens,total_tokens,
+                     latency_ms,outcome,retry_number,vacancy_id,source,query,estimated_cost_usd)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                """,
+                (run_id, candidate_id, call_type, model, prompt_tokens, completion_tokens, total_tokens,
+                 max(0, latency_ms), outcome, retry_number, vacancy_id, source, query, cost),
+            )
+            planner_increment = 1 if call_type == "planner" else 0
+            followup_increment = 1 if call_type == "followup_planner" else 0
+            vacancy_increment = 1 if call_type == "vacancy_analysis" else 0
+            cur.execute(
+                """
+                UPDATE search_runs
+                SET planner_calls=planner_calls+%s, followup_calls=followup_calls+%s,
+                    vacancy_ai_calls=vacancy_ai_calls+%s, total_llm_calls=total_llm_calls+1,
+                    input_tokens=input_tokens+COALESCE(%s,0), output_tokens=output_tokens+COALESCE(%s,0),
+                    total_tokens=total_tokens+COALESCE(%s,0), estimated_cost_usd=estimated_cost_usd+%s
+                WHERE id=%s
+                """,
+                (planner_increment, followup_increment, vacancy_increment, prompt_tokens,
+                 completion_tokens, total_tokens, cost, run_id),
+            )
+            conn.commit()
+    except Exception:
+        # Telemetry must never change search behavior if storage is unavailable.
+        return
+
+
+def call_openrouter_with_retry(client: OpenAI, *, model: str, messages: list[dict[str, str]], temperature: float,
+                               telemetry: dict[str, Any] | None = None):
     attempts = AI_MAX_RETRIES + 1
     for attempt in range(attempts):
+        started = time.perf_counter()
         try:
-            return client.chat.completions.create(
+            response = client.chat.completions.create(
                 model=model,
                 messages=messages,
                 temperature=temperature,
             )
+            if telemetry:
+                record_llm_usage(**telemetry, model=model, response=response,
+                                 latency_ms=round((time.perf_counter() - started) * 1000),
+                                 outcome="success", retry_number=attempt)
+            return response
         except Exception as exc:
+            if telemetry:
+                record_llm_usage(**telemetry, model=model, response=None,
+                                 latency_ms=round((time.perf_counter() - started) * 1000),
+                                 outcome="error", retry_number=attempt)
             if attempt >= attempts - 1 or not is_retryable_ai_error(exc):
                 raise
             delay = min(AI_RETRY_MAX_SECONDS, AI_RETRY_BASE_SECONDS * (2 ** attempt))
@@ -519,7 +609,8 @@ def _salary_type(value: Any) -> str | None:
     return None
 
 
-def plan_agent_hypotheses(candidate: dict, strategy: dict, source_names: list[str], feedback: dict | None = None) -> list[dict]:
+def plan_agent_hypotheses(candidate: dict, strategy: dict, source_names: list[str], feedback: dict | None = None,
+                          *, run_id: int | None = None, candidate_id: int | None = None) -> list[dict]:
     fallback = _fallback_agent_plan(strategy, source_names, AGENT_MAX_QUERIES)
     if not OPENROUTER_API_KEY or not source_names:
         return fallback
@@ -543,7 +634,11 @@ PREVIOUS RESULT: {json.dumps(feedback or {}, ensure_ascii=False)}
 """
     try:
         client = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=AI_TIMEOUT_SECONDS, max_retries=0)
-        response = call_openrouter_with_retry(client, model=OPENROUTER_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.0)
+        response = call_openrouter_with_retry(
+            client, model=OPENROUTER_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.0,
+            telemetry={"run_id": run_id, "candidate_id": candidate_id, "call_type": "followup_planner" if feedback else "planner",
+                       "vacancy_id": None, "source": None, "query": None},
+        )
         plan = _sanitize_agent_plan(parse_ai_response(response), candidate, strategy, source_names, AGENT_MAX_QUERIES)
         if feedback:
             previous = feedback.get("previous_hypothesis") or {}
@@ -557,7 +652,7 @@ PREVIOUS RESULT: {json.dumps(feedback or {}, ensure_ascii=False)}
         return fallback
 
 
-def analyze_match(candidate: dict, job: dict) -> dict:
+def analyze_match(candidate: dict, job: dict, *, run_id: int | None = None, candidate_id: int | None = None) -> dict:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is missing")
 
@@ -745,6 +840,8 @@ Description:
         model=OPENROUTER_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.0,
+        telemetry={"run_id": run_id, "candidate_id": candidate_id, "call_type": "vacancy_analysis",
+                   "vacancy_id": job.get("_vacancy_id"), "source": job.get("source"), "query": job.get("_agent_query")},
     )
     result = parse_ai_response(response)
 
@@ -993,6 +1090,10 @@ def run_payload(row: tuple) -> dict:
         "strong_match_count": row[13] or 0, "source_metrics": row[14] or {},
         "started_at": row[15], "finished_at": row[16],
         "last_progress_at": row[17], "last_error": row[18],
+        "planner_calls": row[19] or 0, "followup_calls": row[20] or 0,
+        "vacancy_ai_calls": row[21] or 0, "total_llm_calls": row[22] or 0,
+        "input_tokens": row[23] or 0, "output_tokens": row[24] or 0,
+        "total_tokens": row[25] or 0, "estimated_cost_usd": float(row[26] or 0),
     }
 
 
@@ -1257,11 +1358,11 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
     source_names = [*source_map, *AGENT_VIRTUAL_SOURCES]
 
     def initial_plan() -> list[dict]:
-        return plan_agent_hypotheses(candidate, strategy, source_names)
+        return plan_agent_hypotheses(candidate, strategy, source_names, run_id=run_id, candidate_id=candidate_id)
 
     def follow_up_plan(previous: dict, feedback: dict) -> list[dict]:
         feedback = {**feedback, "previous_hypothesis": previous}
-        return plan_agent_hypotheses(candidate, strategy, source_names, feedback)
+        return plan_agent_hypotheses(candidate, strategy, source_names, feedback, run_id=run_id, candidate_id=candidate_id)
 
     def sample(job: dict, reason: str | None = None) -> dict:
         item = {key: job.get(key) for key in ("title", "company", "location", "salary_text", "source_url")}
@@ -1308,6 +1409,7 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
                 job["_agent_source"] = "company_careers"
                 job["_agent_branch"] = branch_id
                 job["_agent_filters"] = hypothesis.get("filters") or {}
+                job["_agent_query"] = hypothesis["query"]
             return {"source": source_name, "query": hypothesis["query"], "filters": hypothesis.get("filters", {}),
                     "total_found": len(jobs), "top_samples": [sample(job) for job in jobs[:5]],
                     "rejected_samples": rejected[:5],
@@ -1352,6 +1454,7 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
             job["_agent_source"] = source_name
             job["_agent_branch"] = branch_id
             job["_agent_filters"] = hypothesis.get("filters") or {}
+            job["_agent_query"] = hypothesis["query"]
         stats["fetched"] += len(filtered)
         ranked = sorted(filtered, key=lambda item: cheap_priority_score(candidate, item), reverse=True)
         branch["top_samples"] = [sample(job) for job in ranked[:5]]
@@ -1404,7 +1507,7 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
             return None
 
     def evaluate_vacancy(job: dict) -> dict:
-        return analyze_match(candidate, job)
+        return analyze_match(candidate, job, run_id=run_id, candidate_id=candidate_id)
 
     def persist_match(job: dict, result: dict) -> None:
         save_match(candidate_id, job["_vacancy_id"], result)
@@ -1452,7 +1555,8 @@ def get_run(run_id: int) -> dict:
             SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
                    need_info_count,show_count,error_count,source_checked_count,search_directions_count,
                    inspected_count,strong_match_count,source_metrics,started_at,finished_at,
-                   last_progress_at,last_error
+                   last_progress_at,last_error,planner_calls,followup_calls,vacancy_ai_calls,total_llm_calls,
+                   input_tokens,output_tokens,total_tokens,estimated_cost_usd
             FROM search_runs WHERE id=%s
         """, (run_id,))
         row = cur.fetchone()
@@ -1508,7 +1612,8 @@ def latest_run(candidate_id: int):
             SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
                    need_info_count,show_count,error_count,source_checked_count,search_directions_count,
                    inspected_count,strong_match_count,source_metrics,started_at,finished_at,
-                   last_progress_at,last_error
+                   last_progress_at,last_error,planner_calls,followup_calls,vacancy_ai_calls,total_llm_calls,
+                   input_tokens,output_tokens,total_tokens,estimated_cost_usd
             FROM search_runs WHERE candidate_id=%s ORDER BY id DESC LIMIT 1
         """, (candidate_id,))
         row = cur.fetchone()

@@ -53,6 +53,7 @@
       DATABASE_URL: postgresql://jobagent:jobagent_change_me@postgres:5432/jobagent
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
       OPENROUTER_MODEL: ${OPENROUTER_MODEL}
+      LLM_MODEL_PRICING: ${LLM_MODEL_PRICING:-{"default":{"input_per_1m":0,"output_per_1m":0}}}
       SEARCH_HTTP_TIMEOUT: "25"
       MAX_JOBS_PER_SOURCE: "100"
       MAX_DESCRIPTION_CHARS: "12000"

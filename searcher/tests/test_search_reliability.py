@@ -63,6 +63,18 @@ class SearchReliabilityTests(unittest.TestCase):
         self.assertEqual(openai.call_args.kwargs["timeout"], main.AI_TIMEOUT_SECONDS)
         self.assertEqual(openai.call_args.kwargs["max_retries"], 0)
 
+    def test_usage_metrics_are_read_from_provider_response(self):
+        response = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30, total_tokens=150))
+        self.assertEqual(main._usage_tokens(response), (120, 30, 150))
+
+    def test_usage_cost_uses_configurable_model_pricing(self):
+        original = main.LLM_MODEL_PRICING
+        try:
+            main.LLM_MODEL_PRICING = {"test-model": {"input_per_1m": 2, "output_per_1m": 4}}
+            self.assertAlmostEqual(main._usage_cost("test-model", 500_000, 250_000), 2.0)
+        finally:
+            main.LLM_MODEL_PRICING = original
+
     def test_repeated_429_is_bounded(self):
         completion = FakeCompletion(error=Retryable429("rate limited"))
         client = SimpleNamespace(chat=SimpleNamespace(completions=completion))
