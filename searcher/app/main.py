@@ -3,6 +3,8 @@ import html
 import json
 import os
 import re
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -10,7 +12,7 @@ import httpx
 import psycopg
 from bs4 import BeautifulSoup
 from fastapi import BackgroundTasks, FastAPI, HTTPException
-from openai import OpenAI
+from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceRegistry, UnsupportedStructureError, adapter_for_url, detect_custom_type
 
 DATABASE_URL = os.environ["DATABASE_URL"]
@@ -20,8 +22,15 @@ REQUEST_TIMEOUT = float(os.environ.get("SEARCH_HTTP_TIMEOUT", "25"))
 MAX_JOBS_PER_SOURCE = int(os.environ.get("MAX_JOBS_PER_SOURCE", "100"))
 MAX_DESCRIPTION_CHARS = int(os.environ.get("MAX_DESCRIPTION_CHARS", "12000"))
 FEED_MATCH_THRESHOLD = int(os.environ.get("FEED_MATCH_THRESHOLD", "60"))
+AI_TIMEOUT_SECONDS = float(os.environ.get("SEARCH_AI_TIMEOUT", "45"))
+AI_MAX_RETRIES = max(0, int(os.environ.get("SEARCH_AI_MAX_RETRIES", "3")))
+AI_RETRY_BASE_SECONDS = float(os.environ.get("SEARCH_AI_RETRY_BASE", "1"))
+AI_RETRY_MAX_SECONDS = float(os.environ.get("SEARCH_AI_RETRY_MAX", "8"))
+STALE_RUN_TIMEOUT_SECONDS = float(os.environ.get("SEARCH_RUN_STALE_TIMEOUT", "900"))
+WATCHDOG_INTERVAL_SECONDS = float(os.environ.get("SEARCH_RUN_WATCHDOG_INTERVAL", "60"))
 
 app = FastAPI(title="ApplyOn Search Engine", version="0.2.0")
+_watchdog_started = False
 
 
 def clean_html(value: str | None) -> str:
@@ -189,13 +198,82 @@ def existing_match(candidate_id: int, vacancy_id: int) -> bool:
         return cur.fetchone() is not None
 
 
+def _ai_error_status_code(exc: Exception) -> int | None:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is not None:
+        try:
+            return int(status_code)
+        except (TypeError, ValueError):
+            pass
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    try:
+        return int(status_code) if status_code is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def is_retryable_ai_error(exc: Exception) -> bool:
+    """Retry only transient provider/network failures, never malformed model output."""
+    if isinstance(exc, (RateLimitError, APIConnectionError, APITimeoutError, TimeoutError, httpx.TimeoutException, httpx.NetworkError)):
+        return True
+    status_code = _ai_error_status_code(exc)
+    return status_code == 429 or status_code is not None and 500 <= status_code <= 599
+
+
+def call_openrouter_with_retry(client: OpenAI, *, model: str, messages: list[dict[str, str]], temperature: float):
+    attempts = AI_MAX_RETRIES + 1
+    for attempt in range(attempts):
+        try:
+            return client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+            )
+        except Exception as exc:
+            if attempt >= attempts - 1 or not is_retryable_ai_error(exc):
+                raise
+            delay = min(AI_RETRY_MAX_SECONDS, AI_RETRY_BASE_SECONDS * (2 ** attempt))
+            time.sleep(max(0.0, delay))
+
+
+def parse_ai_response(response: Any) -> dict:
+    raw = ""
+    choices = getattr(response, "choices", None) or []
+    if choices:
+        message = getattr(choices[0], "message", None)
+        raw = str(getattr(message, "content", None) or "").strip()
+    if not raw:
+        raise RuntimeError("Model returned an empty response")
+
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+
+    try:
+        result = json.loads(raw)
+    except json.JSONDecodeError:
+        start_json, end_json = raw.find("{"), raw.rfind("}")
+        if start_json < 0 or end_json <= start_json:
+            raise RuntimeError(f"Model returned non-JSON: {raw[:500]}")
+        try:
+            result = json.loads(raw[start_json:end_json + 1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Model returned malformed JSON: {exc}") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("Model returned a JSON value instead of an object")
+    return result
+
+
 def analyze_match(candidate: dict, job: dict) -> dict:
     if not OPENROUTER_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is missing")
 
     client = OpenAI(
         api_key=OPENROUTER_API_KEY,
-        base_url="https://openrouter.ai/api/v1"
+        base_url="https://openrouter.ai/api/v1",
+        timeout=AI_TIMEOUT_SECONDS,
+        max_retries=0,
     )
 
     prompt = f"""
@@ -370,26 +448,13 @@ Description:
 {(job.get('description') or '')[:MAX_DESCRIPTION_CHARS]}
 """
 
-    response = client.chat.completions.create(
+    response = call_openrouter_with_retry(
+        client,
         model=OPENROUTER_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.0,
     )
-
-    raw = response.choices[0].message.content or ""
-    raw = raw.strip()
-
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*", "", raw)
-        raw = re.sub(r"\s*```$", "", raw)
-
-    try:
-        result = json.loads(raw)
-    except Exception:
-        start_json, end_json = raw.find("{"), raw.rfind("}")
-        if start_json < 0 or end_json <= start_json:
-            raise RuntimeError(f"Model returned non-JSON: {raw[:500]}")
-        result = json.loads(raw[start_json:end_json + 1])
+    result = parse_ai_response(response)
 
     try:
         score = max(0, min(100, int(result.get("match_score") or 0)))
@@ -557,6 +622,7 @@ def run_payload(row: tuple) -> dict:
         "need_info_count": row[7] or 0, "show_count": row[8] or 0,
         "error_count": row[9] or 0, "source_metrics": row[10] or {},
         "started_at": row[11], "finished_at": row[12],
+        "last_progress_at": row[13], "last_error": row[14],
     }
 
 
@@ -568,11 +634,48 @@ def update_run_progress(run_id: int, stats: dict, status: str | None = None, err
                 prefiltered_count=%s, analyzed_count=%s, apply_count=%s, skip_count=%s,
                 need_info_count=%s, show_count=%s, error_count=%s, source_metrics=%s::jsonb,
                 error_text=COALESCE(%s, error_text),
+                last_error=COALESCE(%s, last_error),
+                last_progress_at=NOW(),
                 finished_at=CASE WHEN %s THEN NOW() ELSE finished_at END
-            WHERE id=%s
+            WHERE id=%s AND status='running'
         """, (status, stats["fetched"], stats["new"], stats["prefiltered"], stats["analyzed"],
-              stats["APPLY"], stats["SKIP"], stats["NEED_INFO"], stats["SHOW"], len(stats["errors"]),
-              json.dumps(stats["sources"], ensure_ascii=False), error_text, finish, run_id))
+               stats["APPLY"], stats["SKIP"], stats["NEED_INFO"], stats["SHOW"], len(stats["errors"]),
+              json.dumps(stats["sources"], ensure_ascii=False), error_text, error_text, finish, run_id))
+        conn.commit()
+
+
+def mark_stale_runs() -> int:
+    """Fail runs that stopped reporting progress, so they cannot remain running forever."""
+    error = f"Search run stalled: no progress for {int(STALE_RUN_TIMEOUT_SECONDS)} seconds"
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE search_runs
+            SET status='failed', error_text=COALESCE(error_text, %s), last_error=%s, finished_at=NOW()
+            WHERE status='running'
+              AND last_progress_at < NOW() - (%s * INTERVAL '1 second')
+        """, (error, error, STALE_RUN_TIMEOUT_SECONDS))
+        count = cur.rowcount
+        conn.commit()
+    return count
+
+
+def _watchdog_loop() -> None:
+    while True:
+        try:
+            mark_stale_runs()
+        except Exception:
+            # A temporary database outage must not kill the watchdog thread.
+            pass
+        time.sleep(max(1.0, WATCHDOG_INTERVAL_SECONDS))
+
+
+@app.on_event("startup")
+def start_stale_run_watchdog() -> None:
+    global _watchdog_started
+    if _watchdog_started:
+        return
+    _watchdog_started = True
+    threading.Thread(target=_watchdog_loop, name="search-run-watchdog", daemon=True).start()
 
 
 def create_search_run(candidate_id: int, sources: list[str]) -> tuple[int, bool]:
@@ -680,7 +783,8 @@ def get_run(run_id: int) -> dict:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute("""
             SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
-                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at
+                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at,
+                   last_progress_at,last_error
             FROM search_runs WHERE id=%s
         """, (run_id,))
         row = cur.fetchone()
@@ -732,7 +836,8 @@ def latest_run(candidate_id: int):
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute("""
             SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
-                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at
+                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at,
+                   last_progress_at,last_error
             FROM search_runs WHERE candidate_id=%s ORDER BY id DESC LIMIT 1
         """, (candidate_id,))
         row = cur.fetchone()
