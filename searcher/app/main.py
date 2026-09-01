@@ -19,6 +19,9 @@ from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 from app.agent import AgentLimits, AgentSearchLoop, vacancy_key
 from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceBlockedError, SourceRegistry, UnsupportedBuiltinAdapter, UnsupportedStructureError, adapter_for_url, detect_custom_type
 from app.strategy import build_search_query_levels, build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
+from app.web_tools import ToolRegistry, ToolRouter
+from app.web_tools.web_reader import JinaReaderBackend
+from app.web_tools.web_search import ConfiguredSearchBackend, ExaMcpBackend
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -46,6 +49,9 @@ AGENT_MAX_QUERIES = max(1, int(os.environ.get("SEARCH_AGENT_MAX_QUERIES", "8")))
 AGENT_MAX_INSPECTED = max(1, int(os.environ.get("SEARCH_AGENT_MAX_INSPECTED", "40")))
 AGENT_MAX_AI_CALLS = max(1, int(os.environ.get("SEARCH_AGENT_MAX_AI_CALLS", "40")))
 AGENT_SOURCE_LIMIT = max(1, int(os.environ.get("SEARCH_AGENT_SOURCE_LIMIT", "50")))
+SEARCH_WEB_TOOLS_ENABLED = os.environ.get("SEARCH_WEB_TOOLS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+SEARCH_WEB_MAX_RESULTS = max(1, int(os.environ.get("SEARCH_WEB_MAX_RESULTS", "10")))
+SEARCH_WEB_RETRIES = max(0, int(os.environ.get("SEARCH_WEB_RETRIES", "1")))
 ACTIVE_BUILTIN_SOURCE_NAMES = ["remotive", "arbeitnow", "remoteok", "himalayas", "working_nomads", "we_work_remotely", "jobspresso"]
 
 app = FastAPI(title="ApplyOn Search Engine", version="0.2.0")
@@ -556,6 +562,7 @@ def _constraint_suffix_for_agent(strategy: dict) -> str:
 
 
 AGENT_VIRTUAL_SOURCES = ["company_careers", "telegram"]
+AGENT_WEB_SOURCES = ["web_search", "discover_company", "search_company_careers", "read_web_page"]
 
 
 def _sanitize_agent_plan(raw: dict, candidate: dict, strategy: dict, source_names: list[str], limit: int) -> list[dict]:
@@ -570,12 +577,14 @@ def _sanitize_agent_plan(raw: dict, candidate: dict, strategy: dict, source_name
         source = allowed_sources.get(str(item.get("source") or "").strip().lower())
         query = str(item.get("query") or "").strip()
         role = str(item.get("role") or "").strip()
-        if not source or not query or not role:
+        if not source or not query or (not role and source != "read_web_page"):
             continue
+        if source == "read_web_page" and not role:
+            role = "web page"
         role_tokens = _agent_query_tokens(role)
-        if vocabulary and not role_tokens.intersection(vocabulary):
+        if source not in AGENT_WEB_SOURCES and vocabulary and not role_tokens.intersection(vocabulary):
             continue
-        if role_tokens and not _agent_query_tokens(query).intersection(role_tokens):
+        if source not in AGENT_WEB_SOURCES and role_tokens and not _agent_query_tokens(query).intersection(role_tokens):
             continue
         supplied = item.get("filters") if isinstance(item.get("filters"), dict) else {}
         filters = {
@@ -1330,6 +1339,11 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
     sources = selected_sources(candidate_id)
     source_map = {item["name"]: item for item in sources if item.get("adapter")}
     source_cache: dict[str, list[dict]] = {}
+    web_router = ToolRouter(
+        ToolRegistry([ExaMcpBackend(), ConfiguredSearchBackend(), JinaReaderBackend()]),
+        max_results=SEARCH_WEB_MAX_RESULTS,
+        retries=SEARCH_WEB_RETRIES,
+    )
     retrieved_keys: set[tuple[str, ...]] = set()
     local_errors: list[str] = []
     stats = {"fetched": 0, "new": 0, "prefiltered": 0, "analyzed": 0, "APPLY": 0, "SKIP": 0,
@@ -1345,6 +1359,11 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         stats["sources"].setdefault(virtual_name, {"status": "BLOCKED" if virtual_name == "telegram" else "AVAILABLE", "url": None,
             "detected_type": virtual_name, "raw_fetched": 0, "fetched": 0, "passed_prefilter": 0,
             "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}})
+    if SEARCH_WEB_TOOLS_ENABLED:
+        for virtual_name in AGENT_WEB_SOURCES:
+            stats["sources"].setdefault(virtual_name, {"status": "AVAILABLE", "url": None,
+                "detected_type": "web_tool", "raw_fetched": 0, "fetched": 0, "passed_prefilter": 0,
+                "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}})
 
     def progress(agent_stats: dict) -> None:
         stats["source_checked_count"] = agent_stats["source_checked_count"]
@@ -1356,6 +1375,8 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
 
     source_names = [*source_map, *AGENT_VIRTUAL_SOURCES]
+    if SEARCH_WEB_TOOLS_ENABLED:
+        source_names.extend(AGENT_WEB_SOURCES)
 
     def initial_plan() -> list[dict]:
         return plan_agent_hypotheses(candidate, strategy, source_names, run_id=run_id, candidate_id=candidate_id)
@@ -1377,6 +1398,49 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
                     "total_found": 0, "top_samples": [], "rejected_samples": [],
                     "quality_reasons": ["Telegram tool is BLOCKED until MTProto credentials are configured"],
                     "source_quality": "blocked", "jobs": []}
+        if SEARCH_WEB_TOOLS_ENABLED and source_name in AGENT_WEB_SOURCES:
+            query = hypothesis["query"]
+            if source_name == "web_search":
+                result = web_router.web_search(query, hypothesis.get("filters") or {})
+            elif source_name == "discover_company":
+                result = web_router.discover_company(query)
+            elif source_name == "read_web_page":
+                result = web_router.read_web_page(query)
+            else:
+                def fetch_adapter(ats_name: str, url: str) -> list[dict]:
+                    for item in source_map.values():
+                        adapter = item.get("adapter")
+                        if getattr(adapter, "source_type", "") == ats_name:
+                            return adapter.fetch(url)
+                    return []
+                result = web_router.search_company_careers(query, fetch_adapter)
+            items = result.items[:AGENT_SOURCE_LIMIT]
+            jobs = []
+            for item in items:
+                if source_name == "search_company_careers" and item.get("title"):
+                    job = dict(item)
+                elif source_name in {"web_search", "discover_company"} and item.get("url"):
+                    job = {"external_id": item["url"], "title": item.get("title") or query,
+                           "company": item.get("company"), "location": None,
+                           "description": item.get("snippet") or "", "source_url": item["url"],
+                           "source": item.get("source") or "web_discovery", "salary_text": None,
+                           "published_at": None, "raw_json": item}
+                else:
+                    continue
+                job["_agent_source"] = source_name
+                job["_agent_branch"] = f"web:{hypothesis.get('branch') or 'target'}:{query}"
+                job["_agent_filters"] = hypothesis.get("filters") or {}
+                job["_agent_query"] = query
+                jobs.append(job)
+            source_metrics = stats["sources"][source_name]
+            source_metrics["raw_fetched"] += len(result.items)
+            source_metrics["fetched"] += len(jobs)
+            branch_id = f"web:{hypothesis.get('branch') or 'target'}:{query}"
+            source_metrics["branches"].setdefault(branch_id, {"role": hypothesis.get("role"), "level": hypothesis.get("branch", "target"), "query": query, "fetched_count": len(jobs), "passed_count": 0, "show_count": 0})
+            return {"source": source_name, "query": query, "filters": hypothesis.get("filters", {}),
+                    "total_found": len(result.items), "top_samples": [sample(job) for job in jobs[:5]],
+                    "rejected_samples": [], "quality_reasons": [result.error] if result.error else [],
+                    "source_quality": "good" if jobs else ("unavailable" if result.status == "UNAVAILABLE" else "weak"), "jobs": jobs}
         if source_name == "company_careers":
             jobs = []
             rejected = []
