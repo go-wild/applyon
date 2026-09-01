@@ -16,6 +16,7 @@ import psycopg
 from bs4 import BeautifulSoup
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
+from app.agent import AgentLimits, AgentSearchLoop, vacancy_key
 from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceBlockedError, SourceRegistry, UnsupportedBuiltinAdapter, UnsupportedStructureError, adapter_for_url, detect_custom_type
 from app.strategy import build_search_query_levels, build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
 
@@ -35,6 +36,12 @@ WATCHDOG_INTERVAL_SECONDS = float(os.environ.get("SEARCH_RUN_WATCHDOG_INTERVAL",
 AI_CONCURRENCY = max(1, int(os.environ.get("SEARCH_AI_CONCURRENCY", "4")))
 SEARCH_MAX_QUERIES = max(1, int(os.environ.get("SEARCH_MAX_QUERIES", "8")))
 SEARCH_MIN_RESULTS_PER_SOURCE = max(1, int(os.environ.get("SEARCH_MIN_RESULTS_PER_SOURCE", "5")))
+AGENT_ENABLED = os.environ.get("SEARCH_AGENT_ENABLED", "true").strip().lower() in {"1", "true", "yes"}
+AGENT_MAX_STEPS = max(1, int(os.environ.get("SEARCH_AGENT_MAX_STEPS", "8")))
+AGENT_MAX_QUERIES = max(1, int(os.environ.get("SEARCH_AGENT_MAX_QUERIES", "8")))
+AGENT_MAX_INSPECTED = max(1, int(os.environ.get("SEARCH_AGENT_MAX_INSPECTED", "40")))
+AGENT_MAX_AI_CALLS = max(1, int(os.environ.get("SEARCH_AGENT_MAX_AI_CALLS", "40")))
+AGENT_SOURCE_LIMIT = max(1, int(os.environ.get("SEARCH_AGENT_SOURCE_LIMIT", "50")))
 ACTIVE_BUILTIN_SOURCE_NAMES = ["remotive", "arbeitnow", "remoteok", "himalayas", "working_nomads", "we_work_remotely", "jobspresso"]
 
 app = FastAPI(title="ApplyOn Search Engine", version="0.2.0")
@@ -409,6 +416,91 @@ def parse_ai_response(response: Any) -> dict:
     if not isinstance(result, dict):
         raise RuntimeError("Model returned a JSON value instead of an object")
     return result
+
+
+def _agent_query_tokens(value: str) -> set[str]:
+    return {token for token in re.findall(r"[a-zа-яё0-9]+", value.lower()) if len(token) >= 3}
+
+
+def _fallback_agent_plan(strategy: dict, source_names: list[str], limit: int) -> list[dict]:
+    """Safe plan used when the planner is unavailable or returns invalid JSON."""
+    roles = []
+    for level in ("target_roles", "adjacent_roles", "broader_roles"):
+        roles.extend((level, role) for role in strategy.get(level) or [])
+    result = []
+    if not source_names:
+        return result
+    for index, (level, role) in enumerate(roles[:limit]):
+        result.append({
+            "source": source_names[index % len(source_names)],
+            "role": role,
+            "branch": level,
+            "query": " ".join(part for part in (role, _constraint_suffix_for_agent(strategy)) if part).strip(),
+            "filters": {"remote_only": bool(strategy.get("remote_only")), "locations": strategy.get("allowed_locations") or [], "languages": strategy.get("languages") or []},
+        })
+    return result
+
+
+def _constraint_suffix_for_agent(strategy: dict) -> str:
+    parts = []
+    if strategy.get("remote_only"):
+        parts.append("remote")
+    if strategy.get("allowed_locations"):
+        parts.append("(" + " OR ".join(strategy["allowed_locations"][:3]) + ")")
+    if strategy.get("languages"):
+        parts.append("(" + " OR ".join(strategy["languages"][:2]) + ")")
+    return " ".join(parts)
+
+
+def _sanitize_agent_plan(raw: dict, strategy: dict, source_names: list[str], limit: int) -> list[dict]:
+    allowed_sources = {name.lower(): name for name in source_names}
+    allowed_roles = [str(role).strip() for key in ("target_roles", "adjacent_roles", "broader_roles") for role in strategy.get(key) or [] if str(role).strip()]
+    allowed_tokens = set().union(*(_agent_query_tokens(role) for role in allowed_roles)) if allowed_roles else set()
+    result = []
+    for item in raw.get("hypotheses") or []:
+        if not isinstance(item, dict):
+            continue
+        source = allowed_sources.get(str(item.get("source") or "").strip().lower())
+        query = str(item.get("query") or "").strip()
+        role = str(item.get("role") or "").strip()
+        if not source or not query or not role:
+            continue
+        if allowed_roles and not any(_agent_query_tokens(role).intersection(_agent_query_tokens(candidate_role)) for candidate_role in allowed_roles):
+            continue
+        if allowed_tokens and not _agent_query_tokens(query).intersection(allowed_tokens):
+            continue
+        result.append({"source": source, "role": role, "branch": str(item.get("branch") or "target"), "query": query, "filters": item.get("filters") if isinstance(item.get("filters"), dict) else {}})
+        if len(result) >= limit:
+            break
+    return result
+
+
+def plan_agent_hypotheses(candidate: dict, strategy: dict, source_names: list[str], feedback: dict | None = None) -> list[dict]:
+    fallback = _fallback_agent_plan(strategy, source_names, AGENT_MAX_QUERIES)
+    if not OPENROUTER_API_KEY or not source_names:
+        return fallback
+    prompt = f"""
+You are the search planner for a job-search agent. Build a small ordered list of search hypotheses.
+Use ONLY the explicit candidate profile, preferences, verified facts, and the provided Search Strategy.
+Never invent a skill, job history, location, language, salary or authorization.
+Choose among the provided sources. Prefer precise role searches, then adjacent/transferable roles.
+Return JSON only: {{\"hypotheses\":[{{\"source\":\"...\",\"role\":\"...\",\"branch\":\"target|adjacent|broader\",\"query\":\"...\",\"filters\":{{}}}}]}}.
+Maximum hypotheses: {AGENT_MAX_QUERIES}.
+
+SOURCES: {json.dumps(source_names, ensure_ascii=False)}
+SEARCH STRATEGY: {json.dumps(strategy, ensure_ascii=False)}
+PROFILE: {json.dumps(candidate.get('profile') or {}, ensure_ascii=False)}
+PREFERENCES: {json.dumps(candidate.get('preferences') or {}, ensure_ascii=False)}
+VERIFIED FACTS: {json.dumps(candidate.get('verified_facts') or [], ensure_ascii=False)}
+PREVIOUS RESULT: {json.dumps(feedback or {}, ensure_ascii=False)}
+"""
+    try:
+        client = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=AI_TIMEOUT_SECONDS, max_retries=0)
+        response = call_openrouter_with_retry(client, model=OPENROUTER_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.0)
+        plan = _sanitize_agent_plan(parse_ai_response(response), strategy, source_names, AGENT_MAX_QUERIES)
+        return plan or fallback
+    except Exception:
+        return fallback
 
 
 def analyze_match(candidate: dict, job: dict) -> dict:
@@ -826,9 +918,11 @@ def run_payload(row: tuple) -> dict:
         "prefiltered_count": row[3] or 0, "analyzed_count": row[4] or 0,
         "apply_count": row[5] or 0, "skip_count": row[6] or 0,
         "need_info_count": row[7] or 0, "show_count": row[8] or 0,
-        "error_count": row[9] or 0, "source_metrics": row[10] or {},
-        "started_at": row[11], "finished_at": row[12],
-        "last_progress_at": row[13], "last_error": row[14],
+        "error_count": row[9] or 0, "source_checked_count": row[10] or 0,
+        "search_directions_count": row[11] or 0, "inspected_count": row[12] or 0,
+        "strong_match_count": row[13] or 0, "source_metrics": row[14] or {},
+        "started_at": row[15], "finished_at": row[16],
+        "last_progress_at": row[17], "last_error": row[18],
     }
 
 
@@ -838,7 +932,9 @@ def update_run_progress(run_id: int, stats: dict, status: str | None = None, err
             UPDATE search_runs
             SET status=COALESCE(%s, status), fetched_count=%s, new_vacancies_count=%s,
                 prefiltered_count=%s, analyzed_count=%s, apply_count=%s, skip_count=%s,
-                need_info_count=%s, show_count=%s, error_count=%s, source_metrics=%s::jsonb,
+                need_info_count=%s, show_count=%s, error_count=%s,
+                source_checked_count=%s, search_directions_count=%s, inspected_count=%s,
+                strong_match_count=%s, source_metrics=%s::jsonb,
                 error_text=COALESCE(%s, error_text),
                 last_error=COALESCE(%s, last_error),
                 last_progress_at=NOW(),
@@ -846,6 +942,8 @@ def update_run_progress(run_id: int, stats: dict, status: str | None = None, err
             WHERE id=%s AND status='running'
         """, (status, stats["fetched"], stats["new"], stats["prefiltered"], stats["analyzed"],
                stats["APPLY"], stats["SKIP"], stats["NEED_INFO"], stats["SHOW"], len(stats["errors"]),
+              stats.get("source_checked_count", 0), stats.get("search_directions_count", 0),
+              stats.get("inspected_count", 0), stats.get("strong_match_count", 0),
               json.dumps(stats["sources"], ensure_ascii=False), error_text, error_text, finish, run_id))
         conn.commit()
 
@@ -907,11 +1005,11 @@ def update_custom_source_status(source_id: int, status: str, error: str | None =
         cur.execute("UPDATE custom_sources SET status=%s,last_error=%s,last_checked_at=NOW() WHERE id=%s", (status, error, source_id))
 
 
-def process_run(run_id: int, candidate_id: int):
+def _process_run_legacy(run_id: int, candidate_id: int, candidate: dict | None = None):
     stats = {"fetched": 0, "new": 0, "prefiltered": 0, "analyzed": 0, "APPLY": 0, "SKIP": 0,
              "NEED_INFO": 0, "SHOW": 0, "errors": [], "sources": {}}
     try:
-        candidate = get_candidate(candidate_id)
+        candidate = candidate or get_candidate(candidate_id)
         all_jobs = []
         strategy = candidate.get("search_strategy") or build_search_strategy(candidate)
         query_levels = build_search_query_levels(strategy, SEARCH_MAX_QUERIES) or [("broader", [{"branch": "broader", "role": "", "query": ""}])]
@@ -1056,11 +1154,154 @@ def process_run(run_id: int, candidate_id: int):
             pass
 
 
+def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
+    strategy = candidate.get("search_strategy") or build_search_strategy(candidate)
+    sources = selected_sources(candidate_id)
+    source_map = {item["name"]: item for item in sources if item.get("adapter")}
+    source_cache: dict[str, list[dict]] = {}
+    retrieved_keys: set[tuple[str, ...]] = set()
+    local_errors: list[str] = []
+    stats = {"fetched": 0, "new": 0, "prefiltered": 0, "analyzed": 0, "APPLY": 0, "SKIP": 0,
+             "NEED_INFO": 0, "SHOW": 0, "errors": [], "sources": {},
+             "source_checked_count": 0, "search_directions_count": 0,
+             "inspected_count": 0, "strong_match_count": 0, "ai_calls": 0}
+    for source in sources:
+        stats["sources"][source["name"]] = {"status": source["status"], "url": source.get("url"),
+            "detected_type": source.get("detected_type"), "raw_fetched": 0, "fetched": 0,
+            "passed_prefilter": 0, "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0,
+            "branches": {}}
+
+    def progress(agent_stats: dict) -> None:
+        stats["source_checked_count"] = agent_stats["source_checked_count"]
+        stats["search_directions_count"] = agent_stats["search_directions_count"]
+        stats["inspected_count"] = agent_stats["inspected_count"]
+        stats["strong_match_count"] = agent_stats["strong_match_count"]
+        stats["ai_calls"] = agent_stats["ai_calls"]
+        stats["errors"] = local_errors + list(agent_stats["errors"])
+        update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
+
+    source_names = list(source_map)
+
+    def initial_plan() -> list[dict]:
+        return plan_agent_hypotheses(candidate, strategy, source_names)
+
+    def follow_up_plan(previous: dict, feedback: dict) -> list[dict]:
+        feedback = {**feedback, "previous_hypothesis": previous}
+        return plan_agent_hypotheses(candidate, strategy, source_names, feedback)
+
+    def search_source(hypothesis: dict) -> list[dict]:
+        source_name = hypothesis["source"]
+        source = source_map.get(source_name)
+        if not source:
+            raise UnsupportedStructureError(f"Unknown source selected by agent: {source_name}")
+        adapter = source["adapter"]
+        supports_queries = bool(getattr(adapter, "supports_queries", False))
+        if not supports_queries and source_name in source_cache:
+            jobs = source_cache[source_name]
+        else:
+            jobs = adapter.fetch(source.get("url"), query=hypothesis["query"]) if supports_queries else adapter.fetch(source.get("url"))
+            if not supports_queries:
+                source_cache[source_name] = jobs
+            stats["sources"][source_name]["raw_fetched"] += len(jobs)
+        filtered = []
+        for job in jobs:
+            if not query_matches_job(job, hypothesis):
+                continue
+            key = vacancy_key(job)
+            if key in retrieved_keys:
+                continue
+            retrieved_keys.add(key)
+            filtered.append(job)
+            if len(filtered) >= AGENT_SOURCE_LIMIT:
+                break
+        source_metrics = stats["sources"][source_name]
+        source_metrics["fetched"] += len(filtered)
+        branch_id = f"{hypothesis.get('branch') or 'target'}:{hypothesis.get('role') or hypothesis['query']}"
+        branch = source_metrics["branches"].setdefault(branch_id, {"role": hypothesis.get("role"), "level": hypothesis.get("branch", "target"), "query": hypothesis["query"], "fetched_count": 0, "passed_count": 0, "show_count": 0})
+        branch["fetched_count"] += len(filtered)
+        for job in filtered:
+            job["_agent_source"] = source_name
+            job["_agent_branch"] = branch_id
+        stats["fetched"] += len(filtered)
+        return filtered
+
+    def inspect_vacancy(job: dict) -> dict | None:
+        source_metrics = stats["sources"][job["_agent_source"]]
+        branch_metrics = source_metrics["branches"][job["_agent_branch"]]
+        allowed, reason = hard_strategy_filter(strategy, job)
+        if not allowed:
+            stats["prefiltered"] += 1
+            source_metrics["prefiltered"] += 1
+            return None
+        prefilter = prefilter_vacancy(candidate, job)
+        if prefilter["decision"] == "PREFILTER_SKIP":
+            stats["prefiltered"] += 1
+            source_metrics["prefiltered"] += 1
+            return None
+        try:
+            vacancy_id, is_new = upsert_vacancy(job)
+            if is_new:
+                stats["new"] += 1
+            if existing_match(candidate_id, vacancy_id):
+                return None
+            job["_vacancy_id"] = vacancy_id
+            source_metrics["passed_prefilter"] += 1
+            branch_metrics["passed_count"] += 1
+            return job
+        except Exception as exc:
+            source_metrics["errors"] += 1
+            local_errors.append(f"{job.get('source')}:{job.get('external_id')}: {type(exc).__name__}: {exc}")
+            return None
+
+    def evaluate_vacancy(job: dict) -> dict:
+        return analyze_match(candidate, job)
+
+    def persist_match(job: dict, result: dict) -> None:
+        save_match(candidate_id, job["_vacancy_id"], result)
+        source_metrics = stats["sources"][job["_agent_source"]]
+        branch_metrics = source_metrics["branches"][job["_agent_branch"]]
+        stats["analyzed"] += 1
+        source_metrics["analyzed"] += 1
+        stats[result["decision"]] += 1
+        if feed_eligible(result):
+            stats["SHOW"] += 1
+            stats["strong_match_count"] += 1
+            source_metrics["show"] += 1
+            branch_metrics["show_count"] += 1
+
+    loop = AgentSearchLoop(
+        limits=AgentLimits(max_steps=AGENT_MAX_STEPS, max_queries=AGENT_MAX_QUERIES,
+                           max_inspected=AGENT_MAX_INSPECTED, max_ai_calls=AGENT_MAX_AI_CALLS),
+        initial_plan=initial_plan, follow_up_plan=follow_up_plan, search_source=search_source,
+        inspect_vacancy=inspect_vacancy, evaluate_vacancy=evaluate_vacancy,
+        save_match=persist_match, is_strong_match=feed_eligible, on_progress=progress,
+    )
+    loop.run()
+    update_run_progress(run_id, stats, status="done", error_text="\n".join(stats["errors"][:50]) or None, finish=True)
+
+
+def process_run(run_id: int, candidate_id: int):
+    try:
+        candidate = get_candidate(candidate_id)
+        strategy = candidate.get("search_strategy") or build_search_strategy(candidate)
+        has_roles = any(strategy.get(key) for key in ("target_roles", "adjacent_roles", "broader_roles"))
+        if AGENT_ENABLED and has_roles:
+            _process_agent_run(run_id, candidate_id, candidate)
+        else:
+            _process_run_legacy(run_id, candidate_id, candidate)
+    except Exception as exc:
+        try:
+            update_run_progress(run_id, {"fetched": 0, "new": 0, "prefiltered": 0, "analyzed": 0, "APPLY": 0, "SKIP": 0, "NEED_INFO": 0, "SHOW": 0, "errors": [f"{type(exc).__name__}: {exc}"], "sources": {}}, status="failed", error_text=f"{type(exc).__name__}: {exc}", finish=True)
+        except Exception:
+            pass
+
+
 def get_run(run_id: int) -> dict:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute("""
             SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
-                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at,
+                   need_info_count,show_count,error_count,source_checked_count,search_directions_count,
+                   inspected_count,strong_match_count,source_metrics,started_at,finished_at,
                    last_progress_at,last_error
             FROM search_runs WHERE id=%s
         """, (run_id,))
@@ -1115,7 +1356,8 @@ def latest_run(candidate_id: int):
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute("""
             SELECT id,status,fetched_count,prefiltered_count,analyzed_count,apply_count,skip_count,
-                   need_info_count,show_count,error_count,source_metrics,started_at,finished_at,
+                   need_info_count,show_count,error_count,source_checked_count,search_directions_count,
+                   inspected_count,strong_match_count,source_metrics,started_at,finished_at,
                    last_progress_at,last_error
             FROM search_runs WHERE candidate_id=%s ORDER BY id DESC LIMIT 1
         """, (candidate_id,))

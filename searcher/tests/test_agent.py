@@ -1,0 +1,82 @@
+import os
+import sys
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost/test")
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from app.agent import AgentLimits, AgentSearchLoop
+from app.main import _sanitize_agent_plan
+
+
+def run_agent(plan, follow_up, jobs, evaluate, *, limits=None, save=None):
+    saved = save or []
+    loop = AgentSearchLoop(
+        limits=limits or AgentLimits(max_steps=4, max_queries=4, max_inspected=10, max_ai_calls=10),
+        initial_plan=lambda: plan,
+        follow_up_plan=follow_up,
+        search_source=lambda _hypothesis: jobs,
+        inspect_vacancy=lambda job: job,
+        evaluate_vacancy=evaluate,
+        save_match=lambda job, result: saved.append((job, result)),
+        is_strong_match=lambda result: result.get("decision") == "APPLY",
+    )
+    return loop.run(), saved
+
+
+class AgentSearchTests(unittest.TestCase):
+    def test_different_candidates_produce_different_agent_searches(self):
+        first = {"source": "remotive", "role": "Project Coordinator", "query": "Project Coordinator"}
+        second = {"source": "remotive", "role": "Compliance Specialist", "query": "Compliance Specialist"}
+        seen = []
+        for plan in ([first], [second]):
+            AgentSearchLoop(
+                limits=AgentLimits(max_steps=1, max_queries=1, max_inspected=1, max_ai_calls=1),
+                initial_plan=lambda plan=plan: plan, follow_up_plan=lambda *_: [],
+                search_source=lambda hypothesis: seen.append(hypothesis) or [], inspect_vacancy=lambda job: job,
+                evaluate_vacancy=lambda job: {}, save_match=lambda *_: None, is_strong_match=lambda _: False,
+            ).run()
+        self.assertEqual([item["role"] for item in seen], ["Project Coordinator", "Compliance Specialist"])
+
+    def test_agent_changes_query_after_poor_results(self):
+        followups = []
+        first = {"source": "remotive", "role": "Project Manager", "query": "Project Manager"}
+        second = {"source": "himalayas", "role": "Operations Coordinator", "query": "Operations Coordinator"}
+        stats, _ = run_agent([first], lambda previous, feedback: followups.append((previous, feedback)) or [second], [], lambda _: {"decision": "SKIP"})
+        self.assertEqual(stats["queries"], 2)
+        self.assertEqual(followups[0][0]["query"], "Project Manager")
+
+    def test_strong_match_is_saved_before_loop_finishes(self):
+        jobs = [{"external_id": "1"}, {"external_id": "2"}]
+        saved = []
+        stats, saved = run_agent(
+            [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],
+            lambda *_: [], jobs, lambda job: {"decision": "APPLY" if job["external_id"] == "1" else "SKIP"}, save=saved,
+        )
+        self.assertEqual(saved[0][0]["external_id"], "1")
+        self.assertEqual(stats["strong_match_count"], 1)
+
+    def test_limits_prevent_runaway_ai_calls(self):
+        stats, saved = run_agent(
+            [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],
+            lambda *_: [], [{"external_id": str(i)} for i in range(10)], lambda _: {"decision": "SKIP"},
+            limits=AgentLimits(max_steps=1, max_queries=1, max_inspected=10, max_ai_calls=3),
+        )
+        self.assertEqual(stats["ai_calls"], 3)
+        self.assertEqual(len(saved), 3)
+
+    def test_planner_cannot_introduce_role_outside_strategy(self):
+        result = _sanitize_agent_plan(
+            {"hypotheses": [
+                {"source": "remotive", "role": "Project Manager", "query": "Project Manager"},
+                {"source": "remotive", "role": "Software Engineer", "query": "Software Engineer"},
+            ]},
+            {"target_roles": ["Project Manager"], "adjacent_roles": [], "broader_roles": []},
+            ["remotive"], 8,
+        )
+        self.assertEqual([item["role"] for item in result], ["Project Manager"])
+
+
+if __name__ == "__main__":
+    unittest.main()

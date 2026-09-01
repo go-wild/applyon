@@ -53,6 +53,14 @@ class StrategyTests(unittest.TestCase):
         self.assertFalse(query_matches_job({"title": "Sales Manager", "description": "Project coordination"}, query))
         self.assertFalse(query_matches_job({"title": "Operations Manager", "description": ""}, query))
 
+    def test_explicit_salary_floor_is_conservative(self):
+        strategy = {"salary_constraints": "1000 USD"}
+        allowed, reason = hard_strategy_filter(strategy, {"title": "Coordinator", "salary_text": "800 USD"})
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "SALARY_CONFLICT")
+        allowed, _ = hard_strategy_filter(strategy, {"title": "Coordinator", "salary_text": None})
+        self.assertTrue(allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

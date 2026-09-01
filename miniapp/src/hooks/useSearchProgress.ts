@@ -47,7 +47,7 @@ export function useSearchProgress(onProgress?: (run: SearchRunDto) => void) {
       setCandidateId(id)
       const started = await vacancyApi.startRun(id)
       setRunId(started.run_id)
-      setRun({ run_id: started.run_id, status: 'running', fetched_count: 0, prefiltered_count: 0, analyzed_count: 0, apply_count: 0, skip_count: 0, need_info_count: 0, show_count: 0, error_count: 0, started_at: new Date().toISOString(), finished_at: null })
+      setRun({ run_id: started.run_id, status: 'running', fetched_count: 0, prefiltered_count: 0, analyzed_count: 0, apply_count: 0, skip_count: 0, need_info_count: 0, show_count: 0, error_count: 0, source_checked_count: 0, search_directions_count: 0, inspected_count: 0, strong_match_count: 0, started_at: new Date().toISOString(), finished_at: null })
     } catch { setError(true) } finally { setStarting(false) }
   }, [candidateId, run?.status, starting])
 

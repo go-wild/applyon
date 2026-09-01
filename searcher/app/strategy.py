@@ -74,7 +74,7 @@ def build_search_strategy(candidate: dict) -> dict:
         "languages": _as_list(languages),
         "positive_keywords": _as_list(_first(explicit, ("positive_keywords", "keywords", "must_have_keywords"), [])),
         "negative_keywords": _as_list(_first(explicit, ("negative_keywords",), [])),
-        "salary_constraints": _first(explicit, ("salary_constraints", "salary", "minimum_salary"), None),
+        "salary_constraints": _first(explicit, ("salary_constraints", "salary", "minimum_salary", "minimum_income"), None),
         "broader_roles": _role_list(_first(explicit, ("broader_roles", "transferable_roles"), [])),
     }
     return strategy
@@ -156,4 +156,16 @@ def hard_strategy_filter(strategy: dict, job: dict) -> tuple[bool, str | None]:
     location = str(job.get("location") or "").lower()
     if allowed and location and not any(item in location for item in allowed) and re.search(r"\b(only|based in|required residence|must reside|только|проживани)\b", text):
         return False, "GEO_RESTRICTION"
+    salary_constraint = strategy.get("salary_constraints")
+    if salary_constraint:
+        constraint_text = str(salary_constraint).lower()
+        minimum_values = re.findall(r"\d+(?:[.,]\d+)?", constraint_text)
+        salary_values = re.findall(r"\d+(?:[.,]\d+)?", str(job.get("salary_text") or "").lower())
+        currencies = set(re.findall(r"\b(?:usd|eur|gbp|руб|rub|\$|€|£)\b", constraint_text))
+        job_currencies = set(re.findall(r"\b(?:usd|eur|gbp|руб|rub|\$|€|£)\b", str(job.get("salary_text") or "").lower()))
+        if minimum_values and salary_values and (not currencies or not job_currencies or currencies.intersection(job_currencies)):
+            minimum = float(minimum_values[0].replace(",", "."))
+            maximum = max(float(value.replace(",", ".")) for value in salary_values)
+            if maximum < minimum:
+                return False, "SALARY_CONFLICT"
     return True, None
