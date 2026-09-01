@@ -38,7 +38,7 @@ class AgentSearchLoop:
         limits: AgentLimits,
         initial_plan: Callable[[], list[dict[str, Any]]],
         follow_up_plan: Callable[[dict[str, Any], dict[str, Any]], list[dict[str, Any]]],
-        search_source: Callable[[dict[str, Any]], list[dict[str, Any]]],
+        search_source: Callable[[dict[str, Any]], list[dict[str, Any]] | dict[str, Any]],
         inspect_vacancy: Callable[[dict[str, Any]], dict[str, Any] | None],
         evaluate_vacancy: Callable[[dict[str, Any]], dict[str, Any]],
         save_match: Callable[[dict[str, Any], dict[str, Any]], None],
@@ -83,7 +83,8 @@ class AgentSearchLoop:
             stats["queries"] += 1
             stats["search_directions_count"] = len(seen_hypotheses)
             try:
-                jobs = self.search_source(hypothesis)
+                tool_result = self.search_source(hypothesis)
+                jobs = list(tool_result.get("jobs") or []) if isinstance(tool_result, dict) else list(tool_result or [])
                 stats["source_checked_count"] = max(stats["source_checked_count"], len({item[0] for item in seen_hypotheses}))
             except Exception as exc:
                 self._record_error(stats, f"{key[0]}: {type(exc).__name__}: {exc}")
@@ -121,11 +122,15 @@ class AgentSearchLoop:
             poor_results = inspected_this_step == 0 or stats["strong_match_count"] == strong_before
             if poor_results and stats["agent_steps"] < self.limits.max_steps:
                 try:
-                    pending.extend(self.follow_up_plan(hypothesis, {
+                    feedback = dict(tool_result) if isinstance(tool_result, dict) else {}
+                    feedback.pop("jobs", None)
+                    feedback.update({
+                        "previous_hypothesis": hypothesis,
                         "inspected_count": inspected_this_step,
                         "strong_match_count": stats["strong_match_count"],
                         "reason": "poor_results",
-                    }))
+                    })
+                    pending.extend(self.follow_up_plan(hypothesis, feedback))
                     pending = pending[: self.limits.max_queries]
                 except Exception as exc:
                     self._record_error(stats, f"agent planner: {type(exc).__name__}: {exc}")

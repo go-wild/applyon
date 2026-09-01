@@ -165,8 +165,10 @@ Rules:
 - verified_facts must be directly supported by the resume, not inferred.
 - confidence is 0.0-1.0; use >=0.90 only for explicit facts.
 - prohibited_claims should capture tempting claims the system must NOT make because the resume does not establish them.
-- clarification_questions: maximum 6. Ask only questions that materially affect job matching or truthful applications.
+- clarification_questions: maximum 7. Ask only the single most useful missing decision-critical questions: remote/work format, geography, minimum salary, fixed/variable compensation, language tolerance, hard exclusions, or work authorization when materially relevant.
 - Do not ask things already explicit in the resume.
+- Do not ask for adjacent_roles, missing_requirements, or any field merely because it is absent from the database.
+- Unknown is a valid answer. Never convert unknown into false, no, or an invented fact.
 - Questions must be concise and in Russian.
 
 RESUME:\n{parsed_text[:MAX_AI_CHARS]}
@@ -179,22 +181,72 @@ RESUME:\n{parsed_text[:MAX_AI_CHARS]}
     return _extract_json(raw)
 
 
-STATIC_SEARCH_QUESTIONS = [
-    ("target_roles", "Какие направления вакансий рассматриваем? Напиши несколько ролей через запятую."),
-    ("minimum_income", "Какой минимальный доход рассматриваешь? Укажи сумму и валюту, например: 1500 USD."),
-    ("work_format", "Какой формат работы допускаешь: только удалённо, гибрид или офис тоже?"),
-    ("work_geography", "Из каких стран/регионов можно рассматривать работодателей и есть ли ограничения по месту нахождения сотрудника?"),
-    ("english_tolerance", "Что делать с вакансиями, где английский выше твоего текущего уровня: отсеивать или откликаться при хорошем совпадении остальных требований?"),
-    ("excluded_roles", "Какие вакансии и условия нужно отсеивать всегда? Например: разработка, commission only, неоплачиваемые стажировки."),
-    ("adjacent_roles", "Искать смежные роли, если задачи подходят твоему опыту, даже когда название должности отличается? Ответь да/нет."),
-    ("missing_requirements", "Откликаться, если не хватает одного требования, но в остальном вакансия подходит? Ответь да/нет и при желании уточни границу."),
-]
+DECISION_CRITICAL_KEYS = {
+    "work_format", "remote_only", "work_geography", "minimum_income", "salary_type",
+    "compensation_type", "english_tolerance", "language_tolerance", "excluded_roles",
+    "work_authorization",
+}
+
+
+def _question_key(value: object) -> str:
+    key = str(value or "").strip().lower()
+    return {"remote": "work_format", "salary_min": "minimum_income", "languages": "language_tolerance"}.get(key, key)
+
+
+def _has_explicit_fact(profile: dict, facts: list[dict], key: str) -> bool:
+    aliases = {key}
+    if key in {"work_format", "remote_only"}:
+        aliases |= {"work_format", "remote_only", "remote"}
+    if key in {"language_tolerance", "english_tolerance"}:
+        aliases |= {"language_tolerance", "english_tolerance", "languages", "language"}
+    if key in {"minimum_income", "salary_min"}:
+        aliases |= {"minimum_income", "salary_min", "salary", "salary_constraints"}
+    for name in aliases:
+        if profile.get(name) not in (None, "", [], {}):
+            return True
+        if any(str(item.get("key") or "").lower() == name and item.get("value") not in (None, "", [], {}) for item in facts):
+            return True
+    return False
+
+
+def _decision_questions(profile: dict, facts: list[dict], questions: list[dict]) -> list[dict]:
+    result = []
+    seen = set()
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        key = _question_key(question.get("key"))
+        text = str(question.get("question") or "").strip()
+        if key not in DECISION_CRITICAL_KEYS or not text or key in seen:
+            continue
+        if key in {"adjacent_roles", "missing_requirements"} or _has_explicit_fact(profile, facts, key):
+            continue
+        seen.add(key)
+        result.append({"key": key, "question": text})
+        if len(result) >= 7:
+            break
+    return result
+
+
+def normalize_remote_only_answer(value: str) -> bool | None:
+    text = str(value or "").strip().lower().replace("ё", "е")
+    if not text:
+        return None
+    if any(term in text for term in ("гибрид", "hybrid", "офис", "office", "onsite", "очно")):
+        return False
+    if any(term in text for term in ("удален", "дистанцион", "remote", "fully remote", "wfh")):
+        return True
+    if text in {"да", "yes", "true", "1"}:
+        return True
+    if text in {"нет", "no", "false", "0"}:
+        return False
+    return None
 
 
 def store_ai_profile(candidate_id: int, resume_id: int, profile: dict) -> None:
     profile_copy = dict(profile)
     facts = profile_copy.pop("verified_facts", []) or []
-    questions = profile_copy.pop("clarification_questions", []) or []
+    questions = _decision_questions(profile_copy, facts, profile_copy.pop("clarification_questions", []) or [])
     with psycopg.connect(DATABASE_URL) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -239,13 +291,6 @@ def store_ai_profile(candidate_id: int, resume_id: int, profile: dict) -> None:
                 text = str(q.get("question") or "").strip()
                 if key and text and key not in seen:
                     seen.add(key)
-                    cur.execute(
-                        "INSERT INTO onboarding_questions(candidate_id,question_order,question_key,question_text) VALUES(%s,%s,%s,%s)",
-                        (candidate_id, order, key, text),
-                    )
-                    order += 1
-            for key, text in STATIC_SEARCH_QUESTIONS:
-                if key not in seen:
                     cur.execute(
                         "INSERT INTO onboarding_questions(candidate_id,question_order,question_key,question_text) VALUES(%s,%s,%s,%s)",
                         (candidate_id, order, key, text),
@@ -297,14 +342,17 @@ def answer_current_question(candidate_id: int, answer: str) -> str | None:
                 """,
                 (candidate_id, key, json.dumps(answer, ensure_ascii=False)),
             )
-            if key in {x[0] for x in STATIC_SEARCH_QUESTIONS}:
+            if key in DECISION_CRITICAL_KEYS:
+                preference_update = {key: answer}
+                if key == "work_format":
+                    preference_update["remote_only"] = normalize_remote_only_answer(answer)
                 cur.execute(
                     """
                     UPDATE candidate_profiles
                     SET search_preferences=search_preferences || %s::jsonb, updated_at=NOW()
                     WHERE id=%s
                     """,
-                    (json.dumps({key: answer}, ensure_ascii=False), candidate_id),
+                    (json.dumps(preference_update, ensure_ascii=False), candidate_id),
                 )
         conn.commit()
     return key

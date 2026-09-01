@@ -47,6 +47,18 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(stats["queries"], 2)
         self.assertEqual(followups[0][0]["query"], "Project Manager")
 
+    def test_planner_receives_rich_tool_result(self):
+        feedback = []
+        first = {"source": "remotive", "role": "Project Manager", "query": "Project Manager"}
+        tool_result = {"source": "remotive", "query": "Project Manager", "filters": {"remote_only": True},
+                       "total_found": 2, "top_samples": [{"title": "Project Manager"}],
+                       "rejected_samples": [{"title": "Office Manager", "reason": "ONSITE_CONFLICT"}],
+                       "quality_reasons": ["weak title relevance"], "source_quality": "weak", "jobs": []}
+        run_agent([first], lambda previous, result: feedback.append(result) or [], tool_result,
+                  lambda _: {"decision": "SKIP"})
+        self.assertEqual(feedback[0]["top_samples"][0]["title"], "Project Manager")
+        self.assertEqual(feedback[0]["source_quality"], "weak")
+
     def test_strong_match_is_saved_before_loop_finishes(self):
         jobs = [{"external_id": "1"}, {"external_id": "2"}]
         saved = []
@@ -72,6 +84,7 @@ class AgentSearchTests(unittest.TestCase):
                 {"source": "remotive", "role": "Project Manager", "query": "Project Manager"},
                 {"source": "remotive", "role": "Software Engineer", "query": "Software Engineer"},
             ]},
+            {"profile": {"roles": ["Project Manager"]}},
             {"target_roles": ["Project Manager"], "adjacent_roles": [], "broader_roles": []},
             ["remotive"], 8,
         )

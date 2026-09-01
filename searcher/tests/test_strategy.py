@@ -1,6 +1,6 @@
 import unittest
 
-from app.strategy import build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
+from app.strategy import build_search_queries, build_search_strategy, hard_strategy_filter, normalize_remote_only, query_matches_job
 
 
 class StrategyTests(unittest.TestCase):
@@ -60,6 +60,16 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(reason, "SALARY_CONFLICT")
         allowed, _ = hard_strategy_filter(strategy, {"title": "Coordinator", "salary_text": None})
         self.assertTrue(allowed)
+
+    def test_remote_work_formats_are_normalized_without_false_unknown(self):
+        for value in ("удаленная работа", "только удаленно", "remote", "fully remote"):
+            self.assertIs(normalize_remote_only(value), True)
+            self.assertIs(build_search_strategy({"profile": {}, "preferences": {"work_format": value}, "verified_facts": []})["remote_only"], True)
+        for value in ("гибрид", "офис", "hybrid / office"):
+            self.assertIs(normalize_remote_only(value), False)
+            self.assertIs(build_search_strategy({"profile": {}, "preferences": {"work_format": value}, "verified_facts": []})["remote_only"], False)
+        self.assertIsNone(normalize_remote_only("не решил"))
+        self.assertIsNone(build_search_strategy({"profile": {}, "preferences": {}, "verified_facts": []})["remote_only"])
 
 
 if __name__ == "__main__":

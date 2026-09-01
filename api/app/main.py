@@ -25,6 +25,22 @@ app = FastAPI(title='Job Agent API', version='0.2.0')
 logger = logging.getLogger('applyon.dev_auth')
 logger.setLevel(logging.INFO)
 
+def normalize_remote_only(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    text = str(value or '').strip().lower().replace('ё', 'е')
+    if not text:
+        return None
+    if any(term in text for term in ('гибрид', 'hybrid', 'офис', 'office', 'onsite', 'on-site', 'очно', 'vor ort')):
+        return False
+    if any(term in text for term in ('удален', 'удаленка', 'дистанцион', 'remote', 'fully remote', 'work from home', 'wfh')):
+        return True
+    if text in {'1', 'true', 'yes', 'да'}:
+        return True
+    if text in {'0', 'false', 'no', 'нет'}:
+        return False
+    return None
+
 class VacancyIn(BaseModel):
     title: str
     company: Optional[str] = None
@@ -176,7 +192,18 @@ def profile(x_telegram_init_data: str | None = Header(None), x_dev_candidate_id:
         cur.execute('SELECT id,full_name,profile_json,search_preferences FROM candidate_profiles WHERE id=%s', (cid,)); row = cur.fetchone()
         cur.execute('SELECT strategy_json FROM candidate_search_strategies WHERE candidate_id=%s', (cid,)); strategy = cur.fetchone()
     if not row: raise HTTPException(404, 'Profile not found')
-    return {'candidate_id': row[0], 'full_name': row[1], 'profile': row[2] or {}, 'preferences': row[3] or {}, 'search_strategy': strategy[0] if strategy else None}
+    profile_data = row[2] or {}
+    preferences = row[3] or {}
+    strategy_data = dict(strategy[0] or {}) if strategy else {}
+    explicit_remote = preferences.get('remote_only', profile_data.get('remote_only'))
+    normalized_remote = normalize_remote_only(explicit_remote)
+    if normalized_remote is None:
+        normalized_remote = normalize_remote_only(preferences.get('work_format') or preferences.get('work_mode') or preferences.get('remote') or profile_data.get('work_format'))
+    # Do not expose an old cached false value when the current profile has no
+    # explicit work-format decision.
+    if strategy_data:
+        strategy_data['remote_only'] = normalized_remote
+    return {'candidate_id': row[0], 'full_name': row[1], 'profile': profile_data, 'preferences': preferences, 'search_strategy': strategy_data or None}
 
 def source_settings_payload(candidate_id: int):
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:

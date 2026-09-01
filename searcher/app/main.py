@@ -286,10 +286,15 @@ def get_candidate(candidate_id: int) -> dict:
         cur.execute("SELECT strategy_json, profile_updated_at FROM candidate_search_strategies WHERE candidate_id=%s", (candidate_id,))
         strategy_row = cur.fetchone()
     candidate = {"id": row[0], "profile": row[1] or {}, "preferences": row[2] or {}, "verified_facts": facts, "updated_at": row[3]}
-    if strategy_row and strategy_row[0] and (not row[3] or strategy_row[1] == row[3]):
-        candidate["search_strategy"] = strategy_row[0]
+    current_strategy = build_search_strategy(candidate)
+    stored_strategy = strategy_row[0] if strategy_row and strategy_row[0] else None
+    strategy_is_current = bool(stored_strategy and (not row[3] or strategy_row[1] == row[3]))
+    # Rebuild a cached strategy when normalization rules change its canonical
+    # remote flag; this keeps the agent aligned with the current onboarding answer.
+    if strategy_is_current and stored_strategy.get("remote_only") == current_strategy.get("remote_only"):
+        candidate["search_strategy"] = stored_strategy
     else:
-        candidate["search_strategy"] = build_search_strategy(candidate)
+        candidate["search_strategy"] = current_strategy
         save_search_strategy(candidate_id, row[3], candidate["search_strategy"])
     return candidate
 
@@ -422,6 +427,18 @@ def _agent_query_tokens(value: str) -> set[str]:
     return {token for token in re.findall(r"[a-zа-яё0-9]+", value.lower()) if len(token) >= 3}
 
 
+def _verified_search_vocabulary(candidate: dict, strategy: dict) -> set[str]:
+    profile = candidate.get("profile") or {}
+    values = [
+        *(profile.get("roles") or []), *(profile.get("skills") or []),
+        *(profile.get("industries") or []), *(profile.get("tools") or []),
+        *(item.get("title") or "" for item in profile.get("work_experience") or [] if isinstance(item, dict)),
+        *(responsibility for item in profile.get("work_experience") or [] if isinstance(item, dict) for responsibility in item.get("responsibilities") or []),
+        *(strategy.get(key) or [] for key in ("target_roles", "adjacent_roles", "broader_roles", "positive_keywords")),
+    ]
+    return _agent_query_tokens(" ".join(str(value) for value in values))
+
+
 def _fallback_agent_plan(strategy: dict, source_names: list[str], limit: int) -> list[dict]:
     """Safe plan used when the planner is unavailable or returns invalid JSON."""
     roles = []
@@ -445,17 +462,17 @@ def _constraint_suffix_for_agent(strategy: dict) -> str:
     parts = []
     if strategy.get("remote_only"):
         parts.append("remote")
-    if strategy.get("allowed_locations"):
-        parts.append("(" + " OR ".join(strategy["allowed_locations"][:3]) + ")")
-    if strategy.get("languages"):
-        parts.append("(" + " OR ".join(strategy["languages"][:2]) + ")")
     return " ".join(parts)
 
 
-def _sanitize_agent_plan(raw: dict, strategy: dict, source_names: list[str], limit: int) -> list[dict]:
-    allowed_sources = {name.lower(): name for name in source_names}
-    allowed_roles = [str(role).strip() for key in ("target_roles", "adjacent_roles", "broader_roles") for role in strategy.get(key) or [] if str(role).strip()]
-    allowed_tokens = set().union(*(_agent_query_tokens(role) for role in allowed_roles)) if allowed_roles else set()
+AGENT_VIRTUAL_SOURCES = ["company_careers", "telegram"]
+
+
+def _sanitize_agent_plan(raw: dict, candidate: dict, strategy: dict, source_names: list[str], limit: int) -> list[dict]:
+    allowed_sources = {name.lower(): name for name in [*source_names, *AGENT_VIRTUAL_SOURCES]}
+    vocabulary = _verified_search_vocabulary(candidate, strategy)
+    explicit_locations = {str(item).lower() for item in strategy.get("allowed_locations") or []}
+    explicit_languages = {str(item).lower() for item in strategy.get("languages") or []}
     result = []
     for item in raw.get("hypotheses") or []:
         if not isinstance(item, dict):
@@ -465,14 +482,41 @@ def _sanitize_agent_plan(raw: dict, strategy: dict, source_names: list[str], lim
         role = str(item.get("role") or "").strip()
         if not source or not query or not role:
             continue
-        if allowed_roles and not any(_agent_query_tokens(role).intersection(_agent_query_tokens(candidate_role)) for candidate_role in allowed_roles):
+        role_tokens = _agent_query_tokens(role)
+        if vocabulary and not role_tokens.intersection(vocabulary):
             continue
-        if allowed_tokens and not _agent_query_tokens(query).intersection(allowed_tokens):
+        if role_tokens and not _agent_query_tokens(query).intersection(role_tokens):
             continue
-        result.append({"source": source, "role": role, "branch": str(item.get("branch") or "target"), "query": query, "filters": item.get("filters") if isinstance(item.get("filters"), dict) else {}})
+        supplied = item.get("filters") if isinstance(item.get("filters"), dict) else {}
+        filters = {
+            "remote_only": strategy.get("remote_only") if strategy.get("remote_only") is not None else None,
+            "geography": [item for item in supplied.get("geography", supplied.get("locations", [])) if str(item).lower() in explicit_locations],
+            "salary_min": supplied.get("salary_min") if supplied.get("salary_min") is not None else _salary_min(strategy.get("salary_constraints")),
+            "salary_type": supplied.get("salary_type") or _salary_type(strategy.get("salary_constraints")),
+            "language": [item for item in supplied.get("language", supplied.get("languages", [])) if str(item).lower() in explicit_languages],
+            "seniority": strategy.get("seniority") or None,
+            "excluded_roles": strategy.get("excluded_roles") or [],
+        }
+        result.append({"source": source, "role": role, "branch": str(item.get("branch") or "target"), "query": query, "filters": filters})
         if len(result) >= limit:
             break
     return result
+
+
+def _salary_min(value: Any) -> float | None:
+    if value is None:
+        return None
+    match = re.search(r"\d+(?:[.,]\d+)?", str(value))
+    return float(match.group(0).replace(",", ".")) if match else None
+
+
+def _salary_type(value: Any) -> str | None:
+    text = str(value or "").lower()
+    if any(term in text for term in ("fixed", "фикс", "оклад")):
+        return "fixed"
+    if any(term in text for term in ("variable", "commission", "комисс", "процент")):
+        return "variable"
+    return None
 
 
 def plan_agent_hypotheses(candidate: dict, strategy: dict, source_names: list[str], feedback: dict | None = None) -> list[dict]:
@@ -483,7 +527,10 @@ def plan_agent_hypotheses(candidate: dict, strategy: dict, source_names: list[st
 You are the search planner for a job-search agent. Build a small ordered list of search hypotheses.
 Use ONLY the explicit candidate profile, preferences, verified facts, and the provided Search Strategy.
 Never invent a skill, job history, location, language, salary or authorization.
-Choose among the provided sources. Prefer precise role searches, then adjacent/transferable roles.
+Choose among the provided sources. Prefer precise role searches, then adjacent/transferable roles grounded in verified responsibilities, skills and industries.
+The previous result is evidence, not just a count. If it is weak, change at least two of source, role, query formulation and filters; do not repeat the previous hypothesis.
+Use company_careers when job boards are weak. Telegram is BLOCKED and must not be retried as if it were available.
+Filters must be explicit and truthful. Unknown vacancy data must remain eligible; reject only explicit conflicts.
 Return JSON only: {{\"hypotheses\":[{{\"source\":\"...\",\"role\":\"...\",\"branch\":\"target|adjacent|broader\",\"query\":\"...\",\"filters\":{{}}}}]}}.
 Maximum hypotheses: {AGENT_MAX_QUERIES}.
 
@@ -497,7 +544,14 @@ PREVIOUS RESULT: {json.dumps(feedback or {}, ensure_ascii=False)}
     try:
         client = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=AI_TIMEOUT_SECONDS, max_retries=0)
         response = call_openrouter_with_retry(client, model=OPENROUTER_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.0)
-        plan = _sanitize_agent_plan(parse_ai_response(response), strategy, source_names, AGENT_MAX_QUERIES)
+        plan = _sanitize_agent_plan(parse_ai_response(response), candidate, strategy, source_names, AGENT_MAX_QUERIES)
+        if feedback:
+            previous = feedback.get("previous_hypothesis") or {}
+            previous_key = (str(previous.get("source") or "").lower(), str(previous.get("query") or "").lower())
+            plan = [item for item in plan if (item["source"].lower(), item["query"].lower()) != previous_key]
+            if not plan:
+                fallback = _fallback_agent_plan(strategy, source_names, AGENT_MAX_QUERIES)
+                plan = [item for item in fallback if (item["source"].lower(), item["query"].lower()) != previous_key]
         return plan or fallback
     except Exception:
         return fallback
@@ -912,6 +966,22 @@ def cheap_priority_score(candidate: dict, job: dict) -> int:
     return max(0, min(100, score))
 
 
+def agent_role_relevance(job: dict, hypothesis: dict) -> bool:
+    """Keep native source results broad enough for adjacent roles, then rank before AI."""
+    role = str(hypothesis.get("role") or "").lower()
+    tokens = [token for token in re.findall(r"[a-zа-яё0-9]+", role) if len(token) >= 3]
+    if not tokens:
+        return False
+    title = str(job.get("title") or "").lower()
+    text = _job_text(job).lower()
+    if title:
+        title_words = re.findall(r"[a-zа-яё0-9]+", title)
+        matched = sum(1 for token in tokens if token in title_words or any(word.startswith(token[:5]) for word in title_words if len(word) >= 5))
+    else:
+        matched = sum(1 for token in tokens if token in text or any(word.startswith(token[:5]) for word in re.findall(r"[a-zа-яё0-9]+", text) if len(word) >= 5))
+    return matched >= (len(tokens) if len(tokens) > 1 else 1)
+
+
 def run_payload(row: tuple) -> dict:
     return {
         "run_id": row[0], "status": row[1], "fetched_count": row[2] or 0,
@@ -1170,6 +1240,10 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
             "detected_type": source.get("detected_type"), "raw_fetched": 0, "fetched": 0,
             "passed_prefilter": 0, "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0,
             "branches": {}}
+    for virtual_name in AGENT_VIRTUAL_SOURCES:
+        stats["sources"].setdefault(virtual_name, {"status": "BLOCKED" if virtual_name == "telegram" else "AVAILABLE", "url": None,
+            "detected_type": virtual_name, "raw_fetched": 0, "fetched": 0, "passed_prefilter": 0,
+            "prefiltered": 0, "analyzed": 0, "show": 0, "errors": 0, "branches": {}})
 
     def progress(agent_stats: dict) -> None:
         stats["source_checked_count"] = agent_stats["source_checked_count"]
@@ -1180,7 +1254,7 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         stats["errors"] = local_errors + list(agent_stats["errors"])
         update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
 
-    source_names = list(source_map)
+    source_names = [*source_map, *AGENT_VIRTUAL_SOURCES]
 
     def initial_plan() -> list[dict]:
         return plan_agent_hypotheses(candidate, strategy, source_names)
@@ -1189,8 +1263,56 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         feedback = {**feedback, "previous_hypothesis": previous}
         return plan_agent_hypotheses(candidate, strategy, source_names, feedback)
 
-    def search_source(hypothesis: dict) -> list[dict]:
+    def sample(job: dict, reason: str | None = None) -> dict:
+        item = {key: job.get(key) for key in ("title", "company", "location", "salary_text", "source_url")}
+        if reason:
+            item["reason"] = reason
+        return item
+
+    def search_source(hypothesis: dict) -> dict:
         source_name = hypothesis["source"]
+        if source_name == "telegram":
+            return {"source": source_name, "query": hypothesis["query"], "filters": hypothesis.get("filters", {}),
+                    "total_found": 0, "top_samples": [], "rejected_samples": [],
+                    "quality_reasons": ["Telegram tool is BLOCKED until MTProto credentials are configured"],
+                    "source_quality": "blocked", "jobs": []}
+        if source_name == "company_careers":
+            jobs = []
+            rejected = []
+            for ats_name, ats_source in source_map.items():
+                if getattr(ats_source["adapter"], "source_type", "") not in {"greenhouse", "lever", "ashby", "workable", "smartrecruiters"}:
+                    continue
+                try:
+                    ats_jobs = source_cache.get(ats_name)
+                    if ats_jobs is None:
+                        ats_jobs = ats_source["adapter"].fetch(ats_source.get("url"))
+                        source_cache[ats_name] = ats_jobs
+                        stats["sources"][ats_name]["raw_fetched"] += len(ats_jobs)
+                    for job in ats_jobs:
+                        if not agent_role_relevance(job, hypothesis):
+                            continue
+                        allowed, reason = hard_strategy_filter(strategy, job)
+                        if not allowed:
+                            rejected.append(sample(job, reason))
+                            continue
+                        jobs.append(job)
+                except Exception as exc:
+                    local_errors.append(f"{ats_name}: {type(exc).__name__}: {exc}")
+                    stats["sources"][ats_name]["errors"] += 1
+            jobs = sorted(jobs, key=lambda item: cheap_priority_score(candidate, item), reverse=True)[:AGENT_SOURCE_LIMIT]
+            branch_id = f"{hypothesis.get('branch') or 'target'}:{hypothesis.get('role') or hypothesis['query']}"
+            virtual_metrics = stats["sources"][source_name]
+            virtual_metrics["fetched"] += len(jobs)
+            virtual_metrics["branches"].setdefault(branch_id, {"role": hypothesis.get("role"), "level": hypothesis.get("branch", "target"), "query": hypothesis["query"], "fetched_count": len(jobs), "passed_count": 0, "show_count": 0})
+            for job in jobs:
+                job["_agent_source"] = "company_careers"
+                job["_agent_branch"] = branch_id
+                job["_agent_filters"] = hypothesis.get("filters") or {}
+            return {"source": source_name, "query": hypothesis["query"], "filters": hypothesis.get("filters", {}),
+                    "total_found": len(jobs), "top_samples": [sample(job) for job in jobs[:5]],
+                    "rejected_samples": rejected[:5],
+                    "quality_reasons": [] if jobs else ["ATS boards returned no relevant results"],
+                    "source_quality": "good" if jobs else "weak", "jobs": jobs}
         source = source_map.get(source_name)
         if not source:
             raise UnsupportedStructureError(f"Unknown source selected by agent: {source_name}")
@@ -1204,8 +1326,13 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
                 source_cache[source_name] = jobs
             stats["sources"][source_name]["raw_fetched"] += len(jobs)
         filtered = []
+        rejected = []
         for job in jobs:
-            if not query_matches_job(job, hypothesis):
+            if not agent_role_relevance(job, hypothesis):
+                continue
+            allowed, reason = hard_strategy_filter(strategy, job)
+            if not allowed:
+                rejected.append(sample(job, reason))
                 continue
             key = vacancy_key(job)
             if key in retrieved_keys:
@@ -1219,16 +1346,39 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         branch_id = f"{hypothesis.get('branch') or 'target'}:{hypothesis.get('role') or hypothesis['query']}"
         branch = source_metrics["branches"].setdefault(branch_id, {"role": hypothesis.get("role"), "level": hypothesis.get("branch", "target"), "query": hypothesis["query"], "fetched_count": 0, "passed_count": 0, "show_count": 0})
         branch["fetched_count"] += len(filtered)
+        branch["rejected_samples"] = rejected[:5]
+        branch["source_quality"] = "good" if len(filtered) >= 3 else "weak"
         for job in filtered:
             job["_agent_source"] = source_name
             job["_agent_branch"] = branch_id
+            job["_agent_filters"] = hypothesis.get("filters") or {}
         stats["fetched"] += len(filtered)
-        return filtered
+        ranked = sorted(filtered, key=lambda item: cheap_priority_score(candidate, item), reverse=True)
+        branch["top_samples"] = [sample(job) for job in ranked[:5]]
+        return {"source": source_name, "query": hypothesis["query"], "filters": hypothesis.get("filters", {}),
+                "total_found": len(ranked), "top_samples": [sample(job) for job in ranked[:5]],
+                "rejected_samples": rejected[:5],
+                "quality_reasons": [] if ranked else ["query returned no relevant vacancies", "try another role, query or source"],
+                "source_quality": "good" if len(ranked) >= 3 else "weak", "jobs": ranked}
 
     def inspect_vacancy(job: dict) -> dict | None:
         source_metrics = stats["sources"][job["_agent_source"]]
         branch_metrics = source_metrics["branches"][job["_agent_branch"]]
-        allowed, reason = hard_strategy_filter(strategy, job)
+        filters = job.get("_agent_filters") or {}
+        effective_strategy = dict(strategy)
+        if filters.get("remote_only") is not None:
+            effective_strategy["remote_only"] = filters["remote_only"]
+        if filters.get("geography"):
+            effective_strategy["allowed_locations"] = filters["geography"]
+        if filters.get("excluded_roles"):
+            effective_strategy["excluded_roles"] = list(dict.fromkeys([*(strategy.get("excluded_roles") or []), *filters["excluded_roles"]]))
+        if filters.get("salary_min") is not None:
+            effective_strategy["salary_constraints"] = str(filters["salary_min"])
+        allowed, reason = hard_strategy_filter(effective_strategy, job)
+        if allowed and filters.get("salary_type") == "fixed":
+            salary_text = str(job.get("salary_text") or "").lower()
+            if re.search(r"commission[- ]only|variable[- ]only|bonus[- ]only|только процент|только комис", salary_text):
+                allowed, reason = False, "VARIABLE_COMPENSATION"
         if not allowed:
             stats["prefiltered"] += 1
             source_metrics["prefiltered"] += 1
@@ -1274,7 +1424,7 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
                            max_inspected=AGENT_MAX_INSPECTED, max_ai_calls=AGENT_MAX_AI_CALLS),
         initial_plan=initial_plan, follow_up_plan=follow_up_plan, search_source=search_source,
         inspect_vacancy=inspect_vacancy, evaluate_vacancy=evaluate_vacancy,
-        save_match=persist_match, is_strong_match=feed_eligible, on_progress=progress,
+        save_match=persist_match, is_strong_match=lambda result: feed_eligible(result) and int(result.get("match_score") or 0) >= 80, on_progress=progress,
     )
     loop.run()
     update_run_progress(run_id, stats, status="done", error_text="\n".join(stats["errors"][:50]) or None, finish=True)

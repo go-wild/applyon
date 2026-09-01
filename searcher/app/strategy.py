@@ -48,7 +48,27 @@ def _first(source: dict, keys: tuple[str, ...], default: Any = None) -> Any:
 def _as_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
-    return str(value or "").strip().lower() in {"1", "true", "yes", "да", "remote only", "только удалённая"}
+    return str(value or "").strip().lower() in {"1", "true", "yes", "да", "remote", "remote only", "fully remote", "только удалённая", "только удаленная"}
+
+
+def normalize_remote_only(value: Any) -> bool | None:
+    """Normalize an explicit work format; unknown input stays unknown."""
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower().replace("ё", "е")
+    if not text:
+        return None
+    office_terms = ("гибрид", "hybrid", "офис", "office", "onsite", "on-site", "очно", "vor ort")
+    remote_terms = ("удален", "удаленка", "дистанцион", "remote", "fully remote", "work from home", "wfh")
+    if any(term in text for term in office_terms):
+        return False
+    if any(term in text for term in remote_terms):
+        return True
+    if text in {"1", "true", "yes", "да"}:
+        return True
+    if text in {"0", "false", "no", "нет"}:
+        return False
+    return None
 
 
 def build_search_strategy(candidate: dict) -> dict:
@@ -62,13 +82,18 @@ def build_search_strategy(candidate: dict) -> dict:
     if not languages:
         languages = [item.get("value") for item in facts if str(item.get("key") or "").lower() in {"language", "languages"}]
 
+    explicit_remote = _first(explicit, ("remote_only",), None)
+    remote_only = normalize_remote_only(explicit_remote)
+    if remote_only is None:
+        remote_only = normalize_remote_only(_first(explicit, ("work_format", "work_mode", "remote"), None))
+
     strategy = {
         "target_roles": _role_list(_first(explicit, ("target_roles", "desired_roles", "roles"), [])),
         "adjacent_roles": _role_list(_first(explicit, ("adjacent_roles", "related_roles"), [])),
         "excluded_roles": _as_list(_first(explicit, ("excluded_roles", "prohibited_roles", "excluded_categories"), [])),
         "industries": _as_list(_first(explicit, ("industries", "preferred_industries"), [])),
         "preferred_domains": _as_list(_first(explicit, ("preferred_domains", "domains"), [])),
-        "remote_only": _as_bool(_first(explicit, ("remote_only",), False)) or any(token in str(_first(explicit, ("work_format", "work_mode", "remote"), "")).lower() for token in ("remote only", "только удал", "fully remote", "100% remote")),
+        "remote_only": remote_only,
         "allowed_locations": _locations(_first(explicit, ("allowed_locations", "locations", "geography", "work_geography", "countries"), [])),
         "seniority": str(_first(explicit, ("seniority", "level"), "") or "").strip(),
         "languages": _as_list(languages),
