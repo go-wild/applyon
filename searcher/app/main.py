@@ -14,9 +14,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 import psycopg
 from bs4 import BeautifulSoup
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException
 from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 from app.agent import AgentLimits, AgentSearchLoop, vacancy_key
+from app.candidate_context import build_candidate_search_context, build_search_request
 from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceBlockedError, SourceRegistry, UnsupportedBuiltinAdapter, UnsupportedStructureError, adapter_for_url, detect_custom_type
 from app.strategy import build_search_query_levels, build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
 from app.web_tools import ToolRegistry, ToolRouter
@@ -686,6 +687,7 @@ Maximum hypotheses: {AGENT_MAX_QUERIES}.
 
 SOURCES: {json.dumps(source_names, ensure_ascii=False)}
 SEARCH STRATEGY: {json.dumps(strategy, ensure_ascii=False)}
+CURRENT SEARCH REQUEST: {json.dumps(candidate.get('search_request') or {}, ensure_ascii=False)}
 PROFILE: {json.dumps(candidate.get('profile') or {}, ensure_ascii=False)}
 PREFERENCES: {json.dumps(candidate.get('preferences') or {}, ensure_ascii=False)}
 VERIFIED FACTS: {json.dumps(candidate.get('verified_facts') or [], ensure_ascii=False)}
@@ -880,6 +882,9 @@ CANDIDATE PROFILE:
 
 SEARCH PREFERENCES:
 {json.dumps(candidate['preferences'], ensure_ascii=False)}
+
+CURRENT SEARCH REQUEST:
+{json.dumps(candidate.get('search_request') or {}, ensure_ascii=False)}
 
 VERIFIED FACTS:
 {json.dumps(candidate['verified_facts'], ensure_ascii=False)}
@@ -1236,14 +1241,14 @@ def start_stale_run_watchdog() -> None:
     threading.Thread(target=_watchdog_loop, name="search-run-watchdog", daemon=True).start()
 
 
-def create_search_run(candidate_id: int, sources: list[str]) -> tuple[int, bool]:
+def create_search_run(candidate_id: int, sources: list[str], search_request: dict | None = None) -> tuple[int, bool]:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute("SELECT id FROM search_runs WHERE candidate_id=%s AND status='running' ORDER BY id DESC LIMIT 1", (candidate_id,))
         active = cur.fetchone()
         if active:
             return active[0], False
         try:
-            cur.execute("INSERT INTO search_runs(candidate_id,sources) VALUES(%s,%s::jsonb) RETURNING id", (candidate_id, json.dumps(sources)))
+            cur.execute("INSERT INTO search_runs(candidate_id,sources,search_request) VALUES(%s,%s::jsonb,%s::jsonb) RETURNING id", (candidate_id, json.dumps(sources), json.dumps(search_request or {}, ensure_ascii=False)))
             return cur.fetchone()[0], True
         except psycopg.errors.UniqueViolation:
             conn.rollback()
@@ -1687,10 +1692,15 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
     update_run_progress(run_id, stats, status="done", error_text="\n".join(stats["errors"][:50]) or None, finish=True)
 
 
-def process_run(run_id: int, candidate_id: int):
+def process_run(run_id: int, candidate_id: int, search_request: dict | None = None):
     try:
         candidate = get_candidate(candidate_id)
-        strategy = candidate.get("search_strategy") or build_search_strategy(candidate)
+        request = build_search_request(search_request)
+        context = build_candidate_search_context(candidate, request)
+        candidate["search_context"] = context
+        candidate["search_request"] = context["request"]
+        candidate["search_strategy"] = context["effective_strategy"]
+        strategy = context["effective_strategy"]
         has_roles = any(strategy.get(key) for key in ("target_roles", "adjacent_roles", "broader_roles"))
         if AGENT_ENABLED and has_roles:
             _process_agent_run(run_id, candidate_id, candidate)
@@ -1746,16 +1756,17 @@ def check_source(payload: dict):
 
 
 @app.post("/run")
-def run(background_tasks: BackgroundTasks, candidate_id: int | None = None):
+def run(background_tasks: BackgroundTasks, candidate_id: int | None = None, body: dict | None = Body(default=None)):
+    search_request = build_search_request(body)
     ids = [candidate_id] if candidate_id is not None else list_ready_candidates()
     if not ids:
         raise HTTPException(409, "No candidates with completed profile and search preferences")
     sources = ["remotive", "arbeitnow"]
     runs = []
     for cid in ids:
-        run_id, should_start = create_search_run(cid, sources)
+        run_id, should_start = create_search_run(cid, sources, search_request)
         if should_start:
-            background_tasks.add_task(process_run, run_id, cid)
+            background_tasks.add_task(process_run, run_id, cid, search_request)
         runs.append({"run_id": run_id, "status": "running"})
     return runs[0] if candidate_id is not None or len(runs) == 1 else {"runs": runs}
 
