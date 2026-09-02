@@ -113,4 +113,20 @@ docker compose -f docker-compose.prod.yml build
 docker compose -f docker-compose.prod.yml up -d
 ```
 
+## 9. Автоматический GitHub deploy
+
+Файл `.github/workflows/applyon.yml` запускает CI на push/PR и production deploy после успешных проверок. Deploy выполняется на push в `main` или вручную через GitHub Actions `Run workflow`.
+
+В GitHub Secrets добавьте:
+
+- `VPS_HOST` — адрес VPS;
+- `VPS_USER` — SSH-пользователь;
+- `VPS_APP_DIR` — абсолютный путь к checkout ApplyOn;
+- `VPS_SSH_KEY` — приватный deploy key;
+- `VPS_KNOWN_HOSTS` — заранее проверенная строка `ssh-keyscan`.
+
+SSH-пользователь должен иметь доступ к Docker и checkout проекта. Production `.env` остаётся только на VPS. Workflow не передаёт server secrets в GitHub job и не создаёт `.env`.
+
+Для первого запуска настройте GitHub Environment `production`; при необходимости включите required reviewers. После этого новый push в `main` автоматически выполнит pull, migrations, Docker build, restart и HTTPS healthcheck.
+
 После обновления проверьте `/health`, status контейнеров и логи. PostgreSQL и Redis volumes не удаляйте при обновлении.

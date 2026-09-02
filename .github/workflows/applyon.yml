@@ -1,0 +1,88 @@
+name: ApplyOn CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: applyon-production
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python dependencies
+        run: pip install -r searcher/requirements.txt -r bot/requirements.txt -r api/requirements.txt
+      - name: Python syntax
+        shell: bash
+        run: python -m py_compile $(find searcher/app bot/app api/app -name '*.py')
+      - name: Searcher tests
+        run: python -m unittest discover -s searcher/tests -q
+      - name: Bot tests
+        run: python -m unittest discover -s bot/tests -q
+      - name: Mini App checks
+        working-directory: miniapp
+        run: npm ci && npm run typecheck && npm run build
+      - name: Compose validation
+        env:
+          DOMAIN: example.invalid
+          ACME_EMAIL: ci@example.invalid
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.prod.yml config --quiet
+
+  deploy:
+    name: Deploy production
+    needs: checks
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Configure SSH
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+      - name: Install trusted host key
+        env:
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          test -n "$VPS_KNOWN_HOSTS"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+      - name: Deploy on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+        run: |
+          test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$VPS_APP_DIR"
+          ssh "$VPS_USER@$VPS_HOST" bash -s -- "$VPS_APP_DIR" <<'REMOTE'
+          set -eu
+          app_dir="$1"
+          cd "$app_dir"
+          git pull --ff-only origin main
+          docker compose -f docker-compose.prod.yml config --quiet
+          docker compose -f docker-compose.prod.yml up -d postgres redis
+          ./scripts/migrate.sh
+          docker compose -f docker-compose.prod.yml build
+          docker compose -f docker-compose.prod.yml up -d
+          set -a
+          . ./.env
+          set +a
+          curl --fail --silent --show-error "https://api.${DOMAIN}/health" >/dev/null
+          curl --fail --silent --show-error --head "https://app.${DOMAIN}/" >/dev/null
+          REMOTE

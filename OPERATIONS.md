@@ -24,6 +24,20 @@ docker compose -f docker-compose.prod.yml up -d
 
 После обновления проверьте health, логи и Mini App. Не используйте `docker compose down -v`.
 
+## GitHub Actions deploy
+
+При настроенном `.github/workflows/applyon.yml` push в `main` автоматически запускает checks и deploy на VPS. Для ручного запуска используйте GitHub Actions → `ApplyOn CI/CD` → `Run workflow`.
+
+Если deploy остановился, проверьте job output и на VPS выполните:
+
+```sh
+docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml logs --tail=100 api bot searcher caddy
+curl -fsS https://api.<DOMAIN>/health
+```
+
+Не храните production `.env` или SSH private key в repository. Перед изменениями схемы сохраните backup; migration runner идемпотентен.
+
 ## Rollback basics
 
 Перед рискованным обновлением сохраните PostgreSQL backup. Для отката к известному commit:
