@@ -7,7 +7,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost/test")
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from app.agent import AgentLimits, AgentSearchLoop
-from app.main import _role_evidence_priority, _sanitize_agent_plan, builtin_source_status, source_registry
+from app.main import _fallback_agent_plan, _role_evidence_priority, _sanitize_agent_plan, builtin_source_status, source_registry
 
 
 def run_agent(plan, follow_up, jobs, evaluate, *, limits=None, save=None):
@@ -156,6 +156,21 @@ class AgentSearchTests(unittest.TestCase):
     def test_unsupported_builtin_is_not_active(self):
         self.assertEqual(builtin_source_status(source_registry.builtin("djinni").adapter), "NEEDS_ADAPTER")
         self.assertEqual(builtin_source_status(source_registry.builtin("getmatch").adapter), "NEEDS_ADAPTER")
+
+    def test_fallback_plan_uses_verified_role_evidence_and_constraints(self):
+        plan = _fallback_agent_plan({
+            "target_roles": ["Project Manager"],
+            "adjacent_roles": [],
+            "broader_roles": [],
+            "role_evidence_priority": [{"role_family": "Operations Coordinator", "evidence_weight": 3}],
+            "remote_only": True,
+            "allowed_locations": ["Vietnam"],
+            "languages": ["English B1"],
+            "salary_constraints": "800 USD fixed",
+        }, ["remotive"], 3)
+        self.assertEqual([item["role"] for item in plan], ["Project Manager", "Operations Coordinator"])
+        self.assertIn("Vietnam", plan[0]["query"])
+        self.assertIs(plan[0]["filters"]["remote_only"], True)
 
 
 if __name__ == "__main__":

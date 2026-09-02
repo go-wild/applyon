@@ -589,6 +589,12 @@ def _fallback_agent_plan(strategy: dict, source_names: list[str], limit: int) ->
     roles = []
     for level in ("target_roles", "adjacent_roles", "broader_roles"):
         roles.extend((level, role) for role in strategy.get(level) or [])
+    # Add role families only when they are already grounded in verified evidence.
+    # This keeps the fallback personalized without inventing candidate experience.
+    for item in strategy.get("role_evidence_priority") or []:
+        role = str(item.get("role_family") or "").strip() if isinstance(item, dict) else ""
+        if role and not any(str(existing).lower() == role.lower() for _, existing in roles):
+            roles.append(("evidence", role))
     result = []
     if not source_names:
         return result
@@ -598,7 +604,8 @@ def _fallback_agent_plan(strategy: dict, source_names: list[str], limit: int) ->
             "role": role,
             "branch": level,
             "query": " ".join(part for part in (role, _constraint_suffix_for_agent(strategy)) if part).strip(),
-            "filters": {"remote_only": bool(strategy.get("remote_only")), "locations": strategy.get("allowed_locations") or [], "languages": strategy.get("languages") or []},
+            "filters": {"remote_only": strategy.get("remote_only"), "locations": strategy.get("allowed_locations") or [], "languages": strategy.get("languages") or [],
+                        "salary_min": strategy.get("salary_constraints")},
         })
     return result
 
@@ -607,6 +614,12 @@ def _constraint_suffix_for_agent(strategy: dict) -> str:
     parts = []
     if strategy.get("remote_only"):
         parts.append("remote")
+    parts.extend(str(item) for item in (strategy.get("allowed_locations") or [])[:2])
+    parts.extend(str(item) for item in (strategy.get("languages") or [])[:2])
+    salary = str(strategy.get("salary_constraints") or "").strip()
+    if salary:
+        parts.append(salary)
+    parts.extend(str(item) for item in (strategy.get("positive_keywords") or [])[:3])
     return " ".join(parts)
 
 
@@ -674,7 +687,8 @@ def _salary_type(value: Any) -> str | None:
 def plan_agent_hypotheses(candidate: dict, strategy: dict, source_names: list[str], feedback: dict | None = None,
                           *, run_id: int | None = None, candidate_id: int | None = None) -> list[dict]:
     plan_limit = AGENT_MAX_QUERIES if feedback else min(AGENT_INITIAL_PLAN_MAX, AGENT_MAX_QUERIES)
-    fallback = _fallback_agent_plan(strategy, source_names, plan_limit)
+    fallback_strategy = {**strategy, "role_evidence_priority": _role_evidence_priority(candidate, strategy)}
+    fallback = _fallback_agent_plan(fallback_strategy, source_names, plan_limit)
     if not OPENROUTER_API_KEY or not source_names:
         return fallback
     context = candidate.get("search_context") or build_candidate_search_context(candidate)
@@ -711,7 +725,7 @@ PREVIOUS RESULT: {json.dumps(planner_feedback, ensure_ascii=False)}
             previous_key = (str(previous.get("source") or "").lower(), str(previous.get("query") or "").lower())
             plan = [item for item in plan if (item["source"].lower(), item["query"].lower()) != previous_key]
             if not plan:
-                fallback = _fallback_agent_plan(strategy, source_names, plan_limit)
+                fallback = _fallback_agent_plan(fallback_strategy, source_names, plan_limit)
                 plan = [item for item in fallback if (item["source"].lower(), item["query"].lower()) != previous_key]
         return plan or fallback
     except Exception:
