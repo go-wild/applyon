@@ -78,6 +78,17 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(stats["ai_calls"], 3)
         self.assertEqual(len(saved), 3)
 
+    def test_only_ranked_head_per_query_reaches_ai(self):
+        evaluated = []
+        stats, _ = run_agent(
+            [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],
+            lambda *_: [], [{"external_id": str(i)} for i in range(5)],
+            lambda job: evaluated.append(job["external_id"]) or {"decision": "SKIP"},
+            limits=AgentLimits(max_steps=1, max_queries=1, max_inspected=10, max_ai_calls=10, max_candidates_per_query=2),
+        )
+        self.assertEqual(evaluated, ["0", "1"])
+        self.assertEqual(stats["inspected_count"], 2)
+
     def test_duration_limit_stops_followups(self):
         stats, _ = run_agent(
             [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],

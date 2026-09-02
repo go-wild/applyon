@@ -53,6 +53,7 @@ AGENT_MAX_DURATION_SECONDS = max(1.0, float(os.environ.get("SEARCH_AGENT_MAX_DUR
 AGENT_MAX_FOLLOWUP_PLANS = max(0, int(os.environ.get("SEARCH_AGENT_MAX_FOLLOWUPS", "2")))
 AGENT_INITIAL_PLAN_MAX = max(1, min(6, int(os.environ.get("SEARCH_AGENT_INITIAL_PLAN_MAX", "6"))))
 PLANNER_MAX_OUTPUT_TOKENS = max(256, int(os.environ.get("SEARCH_PLANNER_MAX_OUTPUT_TOKENS", "900")))
+AGENT_MAX_CANDIDATES_PER_QUERY = max(1, int(os.environ.get("SEARCH_AGENT_CANDIDATES_PER_QUERY", "10")))
 AGENT_SOURCE_LIMIT = max(1, int(os.environ.get("SEARCH_AGENT_SOURCE_LIMIT", "50")))
 SEARCH_WEB_TOOLS_ENABLED = os.environ.get("SEARCH_WEB_TOOLS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 SEARCH_WEB_MAX_RESULTS = max(1, int(os.environ.get("SEARCH_WEB_MAX_RESULTS", "10")))
@@ -1705,7 +1706,8 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         limits=AgentLimits(max_steps=AGENT_MAX_STEPS, max_queries=AGENT_MAX_QUERIES,
                            max_inspected=AGENT_MAX_INSPECTED, max_ai_calls=AGENT_MAX_AI_CALLS,
                            max_duration_seconds=AGENT_MAX_DURATION_SECONDS,
-                           max_followup_plans=AGENT_MAX_FOLLOWUP_PLANS),
+                           max_followup_plans=AGENT_MAX_FOLLOWUP_PLANS,
+                           max_candidates_per_query=AGENT_MAX_CANDIDATES_PER_QUERY),
         initial_plan=initial_plan, follow_up_plan=follow_up_plan, search_source=search_source,
         inspect_vacancy=inspect_vacancy, evaluate_vacancy=evaluate_vacancy,
         save_match=persist_match, is_strong_match=lambda result: feed_eligible(result) and int(result.get("match_score") or 0) >= 80, on_progress=progress,

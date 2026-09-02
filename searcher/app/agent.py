@@ -13,6 +13,7 @@ class AgentLimits:
     max_ai_calls: int = 40
     max_duration_seconds: float = 300.0
     max_followup_plans: int = 2
+    max_candidates_per_query: int = 10
 
 
 def hypothesis_key(hypothesis: dict[str, Any]) -> tuple[str, str]:
@@ -111,7 +112,9 @@ class AgentSearchLoop:
 
             inspected_this_step = 0
             strong_before = stats["strong_match_count"]
-            for job in jobs:
+            # Search tools may return a large feed. Only the bounded, already
+            # ranked head of each hypothesis is allowed into expensive AI analysis.
+            for job in jobs[: self.limits.max_candidates_per_query]:
                 if stats["inspected_count"] >= self.limits.max_inspected:
                     break
                 job_key = vacancy_key(job)
