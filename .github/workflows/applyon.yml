@@ -52,9 +52,14 @@ jobs:
     environment: production
     steps:
       - name: Configure SSH
-        uses: webfactory/ssh-agent@v0.9.1
-        with:
-          ssh-private-key: ${{ secrets.VPS_SSH_KEY }}
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          test -n "$VPS_SSH_KEY"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/applyon_deploy_key
+          chmod 600 ~/.ssh/applyon_deploy_key
+          trap 'rm -f ~/.ssh/applyon_deploy_key' EXIT
       - name: Install trusted host key
         env:
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
@@ -70,7 +75,7 @@ jobs:
           VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
         run: |
           test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$VPS_APP_DIR"
-          ssh "$VPS_USER@$VPS_HOST" bash -s -- "$VPS_APP_DIR" <<'REMOTE'
+          ssh -i ~/.ssh/applyon_deploy_key "$VPS_USER@$VPS_HOST" bash -s -- "$VPS_APP_DIR" <<'REMOTE'
           set -eu
           app_dir="$1"
           cd "$app_dir"
@@ -83,6 +88,13 @@ jobs:
           set -a
           . ./.env
           set +a
-          curl --fail --silent --show-error "https://api.${DOMAIN}/health" >/dev/null
-          curl --fail --silent --show-error --head "https://app.${DOMAIN}/" >/dev/null
+          healthy=0
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error "https://api.${DOMAIN}/health" >/dev/null && curl --fail --silent --show-error --head "https://app.${DOMAIN}/" >/dev/null; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          test "$healthy" -eq 1
           REMOTE
