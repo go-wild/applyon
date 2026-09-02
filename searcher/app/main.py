@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup
 from fastapi import BackgroundTasks, Body, FastAPI, HTTPException
 from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 from app.agent import AgentLimits, AgentSearchLoop, vacancy_key
-from app.candidate_context import build_candidate_search_context, build_search_request, compact_planner_context, compact_planner_feedback
+from app.candidate_context import build_candidate_search_context, build_search_request, compact_analysis_context, compact_planner_context, compact_planner_feedback, compact_text
 from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceBlockedError, SourceRegistry, UnsupportedBuiltinAdapter, UnsupportedStructureError, adapter_for_url, detect_custom_type
 from app.strategy import build_search_query_levels, build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
 from app.web_tools import ToolRegistry, ToolRouter
@@ -54,6 +54,7 @@ AGENT_MAX_FOLLOWUP_PLANS = max(0, int(os.environ.get("SEARCH_AGENT_MAX_FOLLOWUPS
 AGENT_INITIAL_PLAN_MAX = max(1, min(6, int(os.environ.get("SEARCH_AGENT_INITIAL_PLAN_MAX", "6"))))
 PLANNER_MAX_OUTPUT_TOKENS = max(256, int(os.environ.get("SEARCH_PLANNER_MAX_OUTPUT_TOKENS", "900")))
 AGENT_MAX_CANDIDATES_PER_QUERY = max(1, int(os.environ.get("SEARCH_AGENT_CANDIDATES_PER_QUERY", "10")))
+ANALYSIS_MAX_OUTPUT_TOKENS = max(256, int(os.environ.get("SEARCH_ANALYSIS_MAX_OUTPUT_TOKENS", "700")))
 AGENT_SOURCE_LIMIT = max(1, int(os.environ.get("SEARCH_AGENT_SOURCE_LIMIT", "50")))
 SEARCH_WEB_TOOLS_ENABLED = os.environ.get("SEARCH_WEB_TOOLS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 SEARCH_WEB_MAX_RESULTS = max(1, int(os.environ.get("SEARCH_WEB_MAX_RESULTS", "10")))
@@ -744,6 +745,7 @@ def analyze_match(candidate: dict, job: dict, *, run_id: int | None = None, cand
         max_retries=0,
     )
 
+    analysis_context = compact_analysis_context(candidate)
     prompt = f"""
 You are the strict decision engine of an autonomous job-application agent.
 
@@ -897,16 +899,7 @@ FORBIDDEN REASONING PHRASES:
 - "can be inferred"
 
 CANDIDATE PROFILE:
-{json.dumps(candidate['profile'], ensure_ascii=False)}
-
-SEARCH PREFERENCES:
-{json.dumps(candidate['preferences'], ensure_ascii=False)}
-
-CURRENT SEARCH REQUEST:
-{json.dumps(candidate.get('search_request') or {}, ensure_ascii=False)}
-
-VERIFIED FACTS:
-{json.dumps(candidate['verified_facts'], ensure_ascii=False)}
+{json.dumps(analysis_context, ensure_ascii=False)}
 
 VACANCY:
 Title: {job.get('title')}
@@ -916,7 +909,7 @@ Salary: {job.get('salary_text')}
 Source: {job.get('source')}
 
 Description:
-{(job.get('description') or '')[:MAX_DESCRIPTION_CHARS]}
+{compact_text(job.get('description'), min(MAX_DESCRIPTION_CHARS, 9000))}
 """
 
     response = call_openrouter_with_retry(
@@ -924,6 +917,7 @@ Description:
         model=OPENROUTER_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.0,
+        max_tokens=ANALYSIS_MAX_OUTPUT_TOKENS,
         telemetry={"run_id": run_id, "candidate_id": candidate_id, "call_type": "vacancy_analysis",
                    "vacancy_id": job.get("_vacancy_id"), "source": job.get("source"), "query": job.get("_agent_query")},
     )

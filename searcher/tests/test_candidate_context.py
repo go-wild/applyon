@@ -6,7 +6,7 @@ from pathlib import Path
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost/test")
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from app.candidate_context import build_candidate_search_context, build_search_request, compact_planner_context, compact_planner_feedback
+from app.candidate_context import build_candidate_search_context, build_search_request, compact_analysis_context, compact_planner_context, compact_planner_feedback, compact_text
 
 
 class CandidateContextTests(unittest.TestCase):
@@ -68,6 +68,19 @@ class CandidateContextTests(unittest.TestCase):
         })
         self.assertNotIn("jobs", compact)
         self.assertEqual(compact["top_samples"][0]["title"], "Coordinator")
+
+    def test_analysis_context_keeps_verified_facts_and_bounds_description(self):
+        candidate = {
+            "profile": {"roles": ["Project Coordinator"]},
+            "preferences": {"remote_only": True, "minimum_income": "800 USD", "excluded_roles": ["sales"]},
+            "verified_facts": [{"key": "language", "value": "English B1", "source": "resume"}] * 100,
+        }
+        compact = compact_analysis_context(candidate)
+        self.assertEqual(compact["preferences"]["remote_only"], True)
+        self.assertEqual(len(compact["verified_facts"]), 40)
+        value = compact_text("a" * 10000, 1000)
+        self.assertLessEqual(len(value), 1025)
+        self.assertIn("[truncated]", value)
 
 
 if __name__ == "__main__":

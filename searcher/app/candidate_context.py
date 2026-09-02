@@ -143,3 +143,31 @@ def compact_planner_feedback(feedback: dict[str, Any] | None) -> dict[str, Any]:
         ]
     compact["quality_reasons"] = [str(value)[:240] for value in (feedback.get("quality_reasons") or [])[:5]]
     return compact
+
+
+def compact_analysis_context(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Bound the repeated candidate payload used by vacancy analysis calls."""
+    context = candidate.get("search_context") or build_candidate_search_context(candidate)
+    compact = compact_planner_context(context)
+    preferences = candidate.get("preferences") or {}
+    decision_keys = (
+        "remote_only", "work_format", "work_geography", "allowed_locations", "locations",
+        "minimum_income", "salary_constraints", "salary_type", "languages", "language",
+        "seniority", "excluded_roles", "excluded_categories", "prohibited_roles",
+    )
+    compact["preferences"] = {key: preferences[key] for key in decision_keys if key in preferences}
+    compact["verified_facts"] = [
+        {key: item.get(key) for key in ("key", "value", "source", "confidence") if key in item}
+        for item in (candidate.get("verified_facts") or [])[:40]
+        if isinstance(item, dict)
+    ]
+    return compact
+
+
+def compact_text(value: Any, limit: int = 9000) -> str:
+    """Keep both requirements at the beginning and compensation/details at the end."""
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    tail = min(1500, limit // 4)
+    return f"{text[:limit - tail]}\n...[truncated]...\n{text[-tail:]}"
