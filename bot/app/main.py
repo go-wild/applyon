@@ -292,16 +292,15 @@ def store_ai_profile(candidate_id: int, resume_id: int, profile: dict) -> None:
             cur.execute("DELETE FROM onboarding_questions WHERE candidate_id=%s", (candidate_id,))
             order = 1
             seen = set()
-            for q in questions:
+            for order, q in enumerate(questions, start=1):
                 key = str(q.get("key") or "").strip()
                 text = str(q.get("question") or "").strip()
                 if key and text and key not in seen:
                     seen.add(key)
                     cur.execute(
-                        "INSERT INTO onboarding_questions(candidate_id,question_order,question_key,question_text) VALUES(%s,%s,%s,%s)",
-                        (candidate_id, order, key, text),
+                        "INSERT INTO onboarding_questions(candidate_id,question_order,question_key,question_text,status) VALUES(%s,%s,%s,%s,%s)",
+                        (candidate_id, order, key, text, "pending" if order == 1 else "deferred"),
                     )
-                    order += 1
         conn.commit()
 
 
@@ -362,6 +361,45 @@ def answer_current_question(candidate_id: int, answer: str) -> str | None:
                 )
         conn.commit()
     return key
+
+
+def advance_onboarding(candidate_id: int) -> None:
+    """Release one useful deferred question after the previous answer."""
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("SELECT profile_json,search_preferences FROM candidate_profiles WHERE id=%s", (candidate_id,))
+        candidate_row = cur.fetchone()
+        cur.execute("SELECT fact_key,fact_value FROM verified_facts WHERE candidate_id=%s", (candidate_id,))
+        facts = [{"key": row[0], "value": row[1]} for row in cur.fetchall()]
+        cur.execute("SELECT id,question_key,question_text FROM onboarding_questions WHERE candidate_id=%s AND status='deferred' ORDER BY question_order,id", (candidate_id,))
+        deferred = [{"id": row[0], "key": row[1], "question": row[2]} for row in cur.fetchall()]
+        if not candidate_row or not deferred:
+            return
+        profile = candidate_row[0] or {}
+        preferences = candidate_row[1] or {}
+        allowed = _decision_questions(profile, facts, deferred)
+        if not allowed:
+            cur.execute("UPDATE onboarding_questions SET status='skipped' WHERE candidate_id=%s AND status='deferred'", (candidate_id,))
+            conn.commit()
+            return
+        chosen_key = None
+        if OPENROUTER_API_KEY:
+            context = {
+                "roles": (profile.get("roles") or [])[:12],
+                "skills": (profile.get("skills") or [])[:20],
+                "preferences": preferences,
+                "verified_facts": facts[:30],
+                "candidates": allowed,
+            }
+            prompt = f"""Choose the single most useful next onboarding question. Use only verified facts and preferences. Do not invent facts. Return JSON only: {{\"question_key\": string|null}}. If no question can materially improve job search, return null.\nCONTEXT: {json.dumps(context, ensure_ascii=False)}"""
+            try:
+                client = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1")
+                response = client.chat.completions.create(model=OPENROUTER_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.0, max_tokens=120)
+                chosen_key = str(_extract_json(response.choices[0].message.content or "").get("question_key") or "").strip()
+            except Exception:
+                chosen_key = None
+        selected = next((item for item in allowed if item["key"] == chosen_key), allowed[0])
+        cur.execute("UPDATE onboarding_questions SET status='pending' WHERE question_key=%s AND candidate_id=%s AND status='deferred'", (selected["key"], candidate_id))
+        conn.commit()
 
 
 @dp.message(CommandStart())
@@ -445,6 +483,7 @@ async def text_received(message: Message):
     if not answer:
         return
     answer_current_question(candidate_id, answer)
+    await asyncio.to_thread(advance_onboarding, candidate_id)
     next_q = get_next_question(candidate_id)
     if next_q:
         await message.answer(f"✅ Сохранил.\n\n{next_q[2]}")
