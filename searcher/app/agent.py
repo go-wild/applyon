@@ -12,6 +12,7 @@ class AgentLimits:
     max_inspected: int = 40
     max_ai_calls: int = 40
     max_duration_seconds: float = 300.0
+    max_followup_plans: int = 2
 
 
 def hypothesis_key(hypothesis: dict[str, Any]) -> tuple[str, str]:
@@ -71,6 +72,7 @@ class AgentSearchLoop:
             "current_step": "planner",
             "current_source": None,
             "current_query": None,
+            "followup_plans": 0,
         }
         started_at = time.monotonic()
         self._emit(stats)
@@ -140,8 +142,9 @@ class AgentSearchLoop:
                     self._emit(stats)
 
             poor_results = inspected_this_step == 0 or stats["strong_match_count"] == strong_before
-            if poor_results and stats["agent_steps"] < self.limits.max_steps and time.monotonic() - started_at < self.limits.max_duration_seconds:
+            if poor_results and stats["agent_steps"] < self.limits.max_steps and stats["followup_plans"] < self.limits.max_followup_plans and time.monotonic() - started_at < self.limits.max_duration_seconds:
                 try:
+                    stats["followup_plans"] += 1
                     stats["current_step"] = "followup_planner"
                     self._emit(stats)
                     feedback = dict(tool_result) if isinstance(tool_result, dict) else {}

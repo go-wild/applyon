@@ -101,3 +101,45 @@ def build_candidate_search_context(candidate: dict[str, Any], request: Any = Non
         "effective_strategy": effective_strategy,
         "request": normalized_request,
     }
+
+
+def compact_planner_context(context: dict[str, Any]) -> dict[str, Any]:
+    """Keep planner input bounded while retaining evidence needed for role search."""
+    profile = context.get("verified_profile") or {}
+    experience = []
+    for item in profile.get("work_experience") or []:
+        if not isinstance(item, dict):
+            continue
+        experience.append({
+            "title": item.get("title"),
+            "responsibilities": [str(value)[:240] for value in (item.get("responsibilities") or [])[:5]],
+        })
+    return {
+        "profile_version": context.get("profile_version"),
+        "roles": [str(value) for value in (profile.get("roles") or [])[:12]],
+        "skills": [str(value) for value in (profile.get("skills") or [])[:20]],
+        "tools": [str(value) for value in (profile.get("tools") or [])[:12]],
+        "industries": [str(value) for value in (profile.get("industries") or [])[:10]],
+        "experience": experience[:8],
+        "languages": context.get("strategy", {}).get("languages") or [],
+        "strategy": context.get("effective_strategy") or {},
+        "request": context.get("request") or {},
+    }
+
+
+def compact_planner_feedback(feedback: dict[str, Any] | None) -> dict[str, Any]:
+    """Pass only bounded planner evidence; never copy normalized jobs into the prompt."""
+    if not isinstance(feedback, dict):
+        return {}
+    compact: dict[str, Any] = {}
+    for key in ("source", "query", "filters", "total_found", "source_quality"):
+        if key in feedback:
+            compact[key] = feedback[key]
+    for key in ("top_samples", "rejected_samples"):
+        values = feedback.get(key) or []
+        compact[key] = [
+            {name: str(item.get(name) or "")[:240] for name in ("title", "company", "location", "salary_text", "source_url", "reason") if name in item}
+            for item in values[:5] if isinstance(item, dict)
+        ]
+    compact["quality_reasons"] = [str(value)[:240] for value in (feedback.get("quality_reasons") or [])[:5]]
+    return compact

@@ -6,7 +6,7 @@ from pathlib import Path
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost/test")
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from app.candidate_context import build_candidate_search_context, build_search_request
+from app.candidate_context import build_candidate_search_context, build_search_request, compact_planner_context, compact_planner_feedback
 
 
 class CandidateContextTests(unittest.TestCase):
@@ -41,6 +41,33 @@ class CandidateContextTests(unittest.TestCase):
     def test_invalid_request_values_are_ignored(self):
         request = build_search_request({"overrides": {"remote_only": "not specified", "salary_min": "unknown", "salary_type": "bonus"}})
         self.assertEqual(request, {"text": None, "overrides": {}})
+
+    def test_planner_context_is_compact_and_bounded(self):
+        context = build_candidate_search_context({
+            "id": 1,
+            "profile": {
+                "roles": [f"Role {i}" for i in range(30)],
+                "skills": [f"Skill {i}" for i in range(40)],
+                "work_experience": [{"title": "Coordinator", "responsibilities": ["x" * 500 for _ in range(10)]} for _ in range(10)],
+            },
+            "preferences": {},
+        })
+        compact = compact_planner_context(context)
+        self.assertLessEqual(len(compact["roles"]), 12)
+        self.assertLessEqual(len(compact["skills"]), 20)
+        self.assertLessEqual(len(compact["experience"]), 8)
+        self.assertTrue(all(len(item["responsibilities"]) <= 5 for item in compact["experience"]))
+        self.assertTrue(all(len(value) <= 240 for item in compact["experience"] for value in item["responsibilities"]))
+
+    def test_planner_feedback_does_not_include_full_jobs(self):
+        compact = compact_planner_feedback({
+            "source": "remotive", "total_found": 100,
+            "jobs": [{"description": "secretly large"} for _ in range(100)],
+            "top_samples": [{"title": "Coordinator", "source_url": "https://example.test/job"}],
+            "quality_reasons": ["weak"],
+        })
+        self.assertNotIn("jobs", compact)
+        self.assertEqual(compact["top_samples"][0]["title"], "Coordinator")
 
 
 if __name__ == "__main__":

@@ -88,6 +88,21 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(stats["current_step"], "timeout")
         self.assertTrue(any("max duration" in error for error in stats["errors"]))
 
+    def test_followup_plans_are_bounded(self):
+        followups = []
+        first = {"source": "remotive", "role": "Project Manager", "query": "Project Manager"}
+
+        def next_plan(_previous, _feedback):
+            followups.append(True)
+            return [{"source": "remotive", "role": "Operations", "query": f"Operations {len(followups)}"}]
+
+        stats, _ = run_agent(
+            [first], next_plan, [], lambda _: {"decision": "SKIP"},
+            limits=AgentLimits(max_steps=8, max_queries=8, max_inspected=1, max_ai_calls=1, max_followup_plans=2),
+        )
+        self.assertEqual(len(followups), 2)
+        self.assertEqual(stats["followup_plans"], 2)
+
     def test_progress_reports_current_execution_step(self):
         events = []
         loop = AgentSearchLoop(

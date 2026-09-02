@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup
 from fastapi import BackgroundTasks, Body, FastAPI, HTTPException
 from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 from app.agent import AgentLimits, AgentSearchLoop, vacancy_key
-from app.candidate_context import build_candidate_search_context, build_search_request
+from app.candidate_context import build_candidate_search_context, build_search_request, compact_planner_context, compact_planner_feedback
 from app.sources import BuiltinSource, FunctionAdapter, SourceAdapter, SourceBlockedError, SourceRegistry, UnsupportedBuiltinAdapter, UnsupportedStructureError, adapter_for_url, detect_custom_type
 from app.strategy import build_search_query_levels, build_search_queries, build_search_strategy, hard_strategy_filter, query_matches_job
 from app.web_tools import ToolRegistry, ToolRouter
@@ -50,6 +50,9 @@ AGENT_MAX_QUERIES = max(1, int(os.environ.get("SEARCH_AGENT_MAX_QUERIES", "8")))
 AGENT_MAX_INSPECTED = max(1, int(os.environ.get("SEARCH_AGENT_MAX_INSPECTED", "40")))
 AGENT_MAX_AI_CALLS = max(1, int(os.environ.get("SEARCH_AGENT_MAX_AI_CALLS", "40")))
 AGENT_MAX_DURATION_SECONDS = max(1.0, float(os.environ.get("SEARCH_AGENT_MAX_DURATION", "300")))
+AGENT_MAX_FOLLOWUP_PLANS = max(0, int(os.environ.get("SEARCH_AGENT_MAX_FOLLOWUPS", "2")))
+AGENT_INITIAL_PLAN_MAX = max(1, min(6, int(os.environ.get("SEARCH_AGENT_INITIAL_PLAN_MAX", "6"))))
+PLANNER_MAX_OUTPUT_TOKENS = max(256, int(os.environ.get("SEARCH_PLANNER_MAX_OUTPUT_TOKENS", "900")))
 AGENT_SOURCE_LIMIT = max(1, int(os.environ.get("SEARCH_AGENT_SOURCE_LIMIT", "50")))
 SEARCH_WEB_TOOLS_ENABLED = os.environ.get("SEARCH_WEB_TOOLS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 SEARCH_WEB_MAX_RESULTS = max(1, int(os.environ.get("SEARCH_WEB_MAX_RESULTS", "10")))
@@ -612,7 +615,7 @@ AGENT_WEB_SOURCES = ["web_search", "discover_company", "search_company_careers",
 
 
 def _sanitize_agent_plan(raw: dict, candidate: dict, strategy: dict, source_names: list[str], limit: int) -> list[dict]:
-    allowed_sources = {name.lower(): name for name in [*source_names, *AGENT_VIRTUAL_SOURCES]}
+    allowed_sources = {name.lower(): name for name in source_names}
     vocabulary = _verified_search_vocabulary(candidate, strategy)
     explicit_locations = {str(item).lower() for item in strategy.get("allowed_locations") or []}
     explicit_languages = {str(item).lower() for item in strategy.get("languages") or []}
@@ -670,9 +673,13 @@ def _salary_type(value: Any) -> str | None:
 
 def plan_agent_hypotheses(candidate: dict, strategy: dict, source_names: list[str], feedback: dict | None = None,
                           *, run_id: int | None = None, candidate_id: int | None = None) -> list[dict]:
-    fallback = _fallback_agent_plan(strategy, source_names, AGENT_MAX_QUERIES)
+    plan_limit = AGENT_MAX_QUERIES if feedback else min(AGENT_INITIAL_PLAN_MAX, AGENT_MAX_QUERIES)
+    fallback = _fallback_agent_plan(strategy, source_names, plan_limit)
     if not OPENROUTER_API_KEY or not source_names:
         return fallback
+    context = candidate.get("search_context") or build_candidate_search_context(candidate)
+    planner_context = compact_planner_context({**context, "effective_strategy": strategy})
+    planner_feedback = compact_planner_feedback(feedback)
     prompt = f"""
 You are the search planner for a job-search agent. Build a small ordered list of search hypotheses.
 Use ONLY the explicit candidate profile, preferences, verified facts, and the provided Search Strategy.
@@ -683,31 +690,28 @@ Use company_careers when job boards are weak. Telegram is BLOCKED and must not b
 For web_search, discover_company and search_company_careers, every query must have clear job intent (jobs, careers, hiring, vacancy or position). Never search people or profiles. Add remote, geography or salary constraints when useful, but do not make one industry/domain the candidate's identity: rank role families by the amount of verified responsibilities, skills and experience. Industries are secondary context unless explicitly stated as the target. Prefer several distinct role families before repeating one domain.
 Filters must be explicit and truthful. Unknown vacancy data must remain eligible; reject only explicit conflicts.
 Return JSON only: {{\"hypotheses\":[{{\"source\":\"...\",\"role\":\"...\",\"branch\":\"target|adjacent|broader\",\"query\":\"...\",\"filters\":{{}}}}]}}.
-Maximum hypotheses: {AGENT_MAX_QUERIES}.
+Maximum hypotheses: {plan_limit}.
 
 SOURCES: {json.dumps(source_names, ensure_ascii=False)}
-SEARCH STRATEGY: {json.dumps(strategy, ensure_ascii=False)}
-CURRENT SEARCH REQUEST: {json.dumps(candidate.get('search_request') or {}, ensure_ascii=False)}
-PROFILE: {json.dumps(candidate.get('profile') or {}, ensure_ascii=False)}
-PREFERENCES: {json.dumps(candidate.get('preferences') or {}, ensure_ascii=False)}
-VERIFIED FACTS: {json.dumps(candidate.get('verified_facts') or [], ensure_ascii=False)}
+COMPACT VERIFIED CANDIDATE CONTEXT: {json.dumps(planner_context, ensure_ascii=False)}
 ROLE EVIDENCE PRIORITY: {json.dumps(_role_evidence_priority(candidate, strategy), ensure_ascii=False)}
-PREVIOUS RESULT: {json.dumps(feedback or {}, ensure_ascii=False)}
+PREVIOUS RESULT: {json.dumps(planner_feedback, ensure_ascii=False)}
 """
     try:
         client = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=AI_TIMEOUT_SECONDS, max_retries=0)
         response = call_openrouter_with_retry(
             client, model=OPENROUTER_MODEL, messages=[{"role": "user", "content": prompt}], temperature=0.0,
+            max_tokens=PLANNER_MAX_OUTPUT_TOKENS,
             telemetry={"run_id": run_id, "candidate_id": candidate_id, "call_type": "followup_planner" if feedback else "planner",
                        "vacancy_id": None, "source": None, "query": None},
         )
-        plan = _sanitize_agent_plan(parse_ai_response(response), candidate, strategy, source_names, AGENT_MAX_QUERIES)
+        plan = _sanitize_agent_plan(parse_ai_response(response), candidate, strategy, source_names, plan_limit)
         if feedback:
             previous = feedback.get("previous_hypothesis") or {}
             previous_key = (str(previous.get("source") or "").lower(), str(previous.get("query") or "").lower())
             plan = [item for item in plan if (item["source"].lower(), item["query"].lower()) != previous_key]
             if not plan:
-                fallback = _fallback_agent_plan(strategy, source_names, AGENT_MAX_QUERIES)
+                fallback = _fallback_agent_plan(strategy, source_names, plan_limit)
                 plan = [item for item in fallback if (item["source"].lower(), item["query"].lower()) != previous_key]
         return plan or fallback
     except Exception:
@@ -1462,7 +1466,10 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         stats["errors"] = local_errors + list(agent_stats["errors"])
         update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
 
-    source_names = [*source_map, *AGENT_VIRTUAL_SOURCES]
+    source_names = [*source_map]
+    if any(getattr(item.get("adapter"), "source_type", "") in {"greenhouse", "lever", "ashby", "workable", "smartrecruiters"}
+           for item in source_map.values()):
+        source_names.append("company_careers")
     if SEARCH_WEB_TOOLS_ENABLED:
         if "web_search" in available_web_tools:
             source_names.extend(["web_search", "discover_company"])
@@ -1683,7 +1690,8 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
     loop = AgentSearchLoop(
         limits=AgentLimits(max_steps=AGENT_MAX_STEPS, max_queries=AGENT_MAX_QUERIES,
                            max_inspected=AGENT_MAX_INSPECTED, max_ai_calls=AGENT_MAX_AI_CALLS,
-                           max_duration_seconds=AGENT_MAX_DURATION_SECONDS),
+                           max_duration_seconds=AGENT_MAX_DURATION_SECONDS,
+                           max_followup_plans=AGENT_MAX_FOLLOWUP_PLANS),
         initial_plan=initial_plan, follow_up_plan=follow_up_plan, search_source=search_source,
         inspect_vacancy=inspect_vacancy, evaluate_vacancy=evaluate_vacancy,
         save_match=persist_match, is_strong_match=lambda result: feed_eligible(result) and int(result.get("match_score") or 0) >= 80, on_progress=progress,
