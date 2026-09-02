@@ -19,9 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Install Python dependencies
@@ -40,6 +40,12 @@ jobs:
         env:
           DOMAIN: example.invalid
           ACME_EMAIL: ci@example.invalid
+          POSTGRES_DB: ci
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-placeholder
+          TELEGRAM_BOT_TOKEN: ci-placeholder
+          OPENROUTER_API_KEY: ci-placeholder
+          OPENROUTER_MODEL: openrouter/free
         run: |
           docker compose config --quiet
           docker compose -f docker-compose.prod.yml config --quiet
