@@ -65,7 +65,6 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/applyon_deploy_key
           chmod 600 ~/.ssh/applyon_deploy_key
-          trap 'rm -f ~/.ssh/applyon_deploy_key' EXIT
       - name: Install trusted host key
         env:
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
@@ -104,3 +103,6 @@ jobs:
           done
           test "$healthy" -eq 1
           REMOTE
+      - name: Cleanup SSH material
+        if: always()
+        run: rm -f ~/.ssh/applyon_deploy_key ~/.ssh/known_hosts
