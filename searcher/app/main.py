@@ -477,16 +477,16 @@ def record_llm_usage(*, run_id: int | None, candidate_id: int | None, call_type:
 
 
 def call_openrouter_with_retry(client: OpenAI, *, model: str, messages: list[dict[str, str]], temperature: float,
+                               max_tokens: int | None = None,
                                telemetry: dict[str, Any] | None = None):
     attempts = AI_MAX_RETRIES + 1
     for attempt in range(attempts):
         started = time.perf_counter()
         try:
-            response = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-            )
+            request = {"model": model, "messages": messages, "temperature": temperature}
+            if max_tokens is not None:
+                request["max_tokens"] = max_tokens
+            response = client.chat.completions.create(**request)
             if telemetry:
                 record_llm_usage(**telemetry, model=model, response=response,
                                  latency_ms=round((time.perf_counter() - started) * 1000),
