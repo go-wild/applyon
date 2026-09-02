@@ -206,6 +206,21 @@ class SearchReliabilityTests(unittest.TestCase):
         self.assertIn("last_progress_at", sql)
         connection.commit.assert_called_once()
 
+    def test_interrupted_runs_are_closed_on_searcher_restart(self):
+        cursor = Mock()
+        cursor.rowcount = 1
+        connection = Mock()
+        connection.__enter__ = Mock(return_value=connection)
+        connection.__exit__ = Mock(return_value=False)
+        connection.cursor.return_value.__enter__ = Mock(return_value=cursor)
+        connection.cursor.return_value.__exit__ = Mock(return_value=False)
+        with patch.object(main.psycopg, "connect", return_value=connection):
+            self.assertEqual(main.mark_interrupted_runs(), 1)
+        sql = cursor.execute.call_args.args[0]
+        self.assertIn("current_step='interrupted'", sql)
+        self.assertIn("WHERE status='running'", sql)
+        connection.commit.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

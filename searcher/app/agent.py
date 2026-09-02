@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 
@@ -10,6 +11,7 @@ class AgentLimits:
     max_queries: int = 8
     max_inspected: int = 40
     max_ai_calls: int = 40
+    max_duration_seconds: float = 300.0
 
 
 def hypothesis_key(hypothesis: dict[str, Any]) -> tuple[str, str]:
@@ -66,12 +68,22 @@ class AgentSearchLoop:
             "agent_steps": 0,
             "queries": 0,
             "errors": [],
+            "current_step": "planner",
+            "current_source": None,
+            "current_query": None,
         }
+        started_at = time.monotonic()
+        self._emit(stats)
         pending = list(self.initial_plan())[: self.limits.max_queries]
         seen_hypotheses: set[tuple[str, str]] = set()
         seen_vacancies: set[tuple[str, ...]] = set()
 
         while pending and stats["agent_steps"] < self.limits.max_steps:
+            if time.monotonic() - started_at >= self.limits.max_duration_seconds:
+                self._record_error(stats, "Agent search exceeded max duration")
+                stats["current_step"] = "timeout"
+                self._emit(stats)
+                break
             if stats["queries"] >= self.limits.max_queries:
                 break
             hypothesis = pending.pop(0)
@@ -82,6 +94,10 @@ class AgentSearchLoop:
             stats["agent_steps"] += 1
             stats["queries"] += 1
             stats["search_directions_count"] = len(seen_hypotheses)
+            stats["current_step"] = "search_source"
+            stats["current_source"] = hypothesis.get("source")
+            stats["current_query"] = hypothesis.get("query")
+            self._emit(stats)
             try:
                 tool_result = self.search_source(hypothesis)
                 jobs = list(tool_result.get("jobs") or []) if isinstance(tool_result, dict) else list(tool_result or [])
@@ -100,6 +116,8 @@ class AgentSearchLoop:
                 if job_key in seen_vacancies:
                     continue
                 seen_vacancies.add(job_key)
+                stats["current_step"] = "inspect_vacancy"
+                self._emit(stats)
                 inspected = self.inspect_vacancy(job)
                 if inspected is None:
                     continue
@@ -108,6 +126,8 @@ class AgentSearchLoop:
                 if stats["ai_calls"] >= self.limits.max_ai_calls:
                     break
                 try:
+                    stats["current_step"] = "evaluate_vacancy"
+                    self._emit(stats)
                     result = self.evaluate_vacancy(inspected)
                     stats["ai_calls"] += 1
                     self.save_match(inspected, result)
@@ -120,8 +140,10 @@ class AgentSearchLoop:
                     self._emit(stats)
 
             poor_results = inspected_this_step == 0 or stats["strong_match_count"] == strong_before
-            if poor_results and stats["agent_steps"] < self.limits.max_steps:
+            if poor_results and stats["agent_steps"] < self.limits.max_steps and time.monotonic() - started_at < self.limits.max_duration_seconds:
                 try:
+                    stats["current_step"] = "followup_planner"
+                    self._emit(stats)
                     feedback = dict(tool_result) if isinstance(tool_result, dict) else {}
                     feedback.pop("jobs", None)
                     feedback.update({
@@ -135,6 +157,8 @@ class AgentSearchLoop:
                 except Exception as exc:
                     self._record_error(stats, f"agent planner: {type(exc).__name__}: {exc}")
             self._emit(stats)
+        stats["current_step"] = "done" if not stats["errors"] or stats["current_step"] != "timeout" else stats["current_step"]
+        self._emit(stats)
         return stats
 
     @staticmethod

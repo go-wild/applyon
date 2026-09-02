@@ -78,6 +78,30 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(stats["ai_calls"], 3)
         self.assertEqual(len(saved), 3)
 
+    def test_duration_limit_stops_followups(self):
+        stats, _ = run_agent(
+            [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],
+            lambda *_: [{"source": "remotive", "role": "Operations", "query": "Operations"}],
+            [], lambda _: {"decision": "SKIP"},
+            limits=AgentLimits(max_steps=8, max_queries=8, max_inspected=1, max_ai_calls=1, max_duration_seconds=0),
+        )
+        self.assertEqual(stats["current_step"], "timeout")
+        self.assertTrue(any("max duration" in error for error in stats["errors"]))
+
+    def test_progress_reports_current_execution_step(self):
+        events = []
+        loop = AgentSearchLoop(
+            limits=AgentLimits(max_steps=1, max_queries=1, max_inspected=1, max_ai_calls=1),
+            initial_plan=lambda: [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],
+            follow_up_plan=lambda *_: [], search_source=lambda _: [], inspect_vacancy=lambda job: job,
+            evaluate_vacancy=lambda _: {"decision": "SKIP"}, save_match=lambda *_: None,
+            is_strong_match=lambda _: False, on_progress=lambda stats: events.append(stats["current_step"]),
+        )
+        loop.run()
+        self.assertIn("planner", events)
+        self.assertIn("search_source", events)
+        self.assertEqual(events[-1], "done")
+
     def test_planner_cannot_introduce_role_outside_strategy(self):
         result = _sanitize_agent_plan(
             {"hypotheses": [

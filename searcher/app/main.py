@@ -48,6 +48,7 @@ AGENT_MAX_STEPS = max(1, int(os.environ.get("SEARCH_AGENT_MAX_STEPS", "8")))
 AGENT_MAX_QUERIES = max(1, int(os.environ.get("SEARCH_AGENT_MAX_QUERIES", "8")))
 AGENT_MAX_INSPECTED = max(1, int(os.environ.get("SEARCH_AGENT_MAX_INSPECTED", "40")))
 AGENT_MAX_AI_CALLS = max(1, int(os.environ.get("SEARCH_AGENT_MAX_AI_CALLS", "40")))
+AGENT_MAX_DURATION_SECONDS = max(1.0, float(os.environ.get("SEARCH_AGENT_MAX_DURATION", "300")))
 AGENT_SOURCE_LIMIT = max(1, int(os.environ.get("SEARCH_AGENT_SOURCE_LIMIT", "50")))
 SEARCH_WEB_TOOLS_ENABLED = os.environ.get("SEARCH_WEB_TOOLS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 SEARCH_WEB_MAX_RESULTS = max(1, int(os.environ.get("SEARCH_WEB_MAX_RESULTS", "10")))
@@ -1153,6 +1154,7 @@ def run_payload(row: tuple) -> dict:
         "vacancy_ai_calls": row[21] or 0, "total_llm_calls": row[22] or 0,
         "input_tokens": row[23] or 0, "output_tokens": row[24] or 0,
         "total_tokens": row[25] or 0, "estimated_cost_usd": float(row[26] or 0),
+        "current_step": row[27], "current_source": row[28], "current_query": row[29],
     }
 
 
@@ -1168,13 +1170,15 @@ def update_run_progress(run_id: int, stats: dict, status: str | None = None, err
                 error_text=COALESCE(%s, error_text),
                 last_error=COALESCE(%s, last_error),
                 last_progress_at=NOW(),
+                current_step=%s, current_source=%s, current_query=%s,
                 finished_at=CASE WHEN %s THEN NOW() ELSE finished_at END
             WHERE id=%s AND status='running'
         """, (status, stats["fetched"], stats["new"], stats["prefiltered"], stats["analyzed"],
                stats["APPLY"], stats["SKIP"], stats["NEED_INFO"], stats["SHOW"], len(stats["errors"]),
               stats.get("source_checked_count", 0), stats.get("search_directions_count", 0),
               stats.get("inspected_count", 0), stats.get("strong_match_count", 0),
-              json.dumps(stats["sources"], ensure_ascii=False), error_text, error_text, finish, run_id))
+              json.dumps(stats["sources"], ensure_ascii=False), error_text, error_text,
+              stats.get("current_step"), stats.get("current_source"), stats.get("current_query"), finish, run_id))
         conn.commit()
 
 
@@ -1188,6 +1192,21 @@ def mark_stale_runs() -> int:
             WHERE status='running'
               AND last_progress_at < NOW() - (%s * INTERVAL '1 second')
         """, (error, error, STALE_RUN_TIMEOUT_SECONDS))
+        count = cur.rowcount
+        conn.commit()
+    return count
+
+
+def mark_interrupted_runs() -> int:
+    """Close in-process jobs that could not survive a searcher restart."""
+    error = "Search run interrupted because the searcher process restarted"
+    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE search_runs
+            SET status='failed', error_text=COALESCE(error_text, %s),
+                last_error=%s, current_step='interrupted', finished_at=COALESCE(finished_at, NOW())
+            WHERE status='running'
+        """, (error, error))
         count = cur.rowcount
         conn.commit()
     return count
@@ -1209,6 +1228,11 @@ def start_stale_run_watchdog() -> None:
     if _watchdog_started:
         return
     _watchdog_started = True
+    try:
+        mark_interrupted_runs()
+    except Exception:
+        # Startup must remain available even if the database is temporarily unavailable.
+        pass
     threading.Thread(target=_watchdog_loop, name="search-run-watchdog", daemon=True).start()
 
 
@@ -1427,6 +1451,9 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
         stats["inspected_count"] = agent_stats["inspected_count"]
         stats["strong_match_count"] = agent_stats["strong_match_count"]
         stats["ai_calls"] = agent_stats["ai_calls"]
+        stats["current_step"] = agent_stats.get("current_step")
+        stats["current_source"] = agent_stats.get("current_source")
+        stats["current_query"] = agent_stats.get("current_query")
         stats["errors"] = local_errors + list(agent_stats["errors"])
         update_run_progress(run_id, stats, error_text="\n".join(stats["errors"][:50]) or None)
 
@@ -1650,7 +1677,8 @@ def _process_agent_run(run_id: int, candidate_id: int, candidate: dict) -> None:
 
     loop = AgentSearchLoop(
         limits=AgentLimits(max_steps=AGENT_MAX_STEPS, max_queries=AGENT_MAX_QUERIES,
-                           max_inspected=AGENT_MAX_INSPECTED, max_ai_calls=AGENT_MAX_AI_CALLS),
+                           max_inspected=AGENT_MAX_INSPECTED, max_ai_calls=AGENT_MAX_AI_CALLS,
+                           max_duration_seconds=AGENT_MAX_DURATION_SECONDS),
         initial_plan=initial_plan, follow_up_plan=follow_up_plan, search_source=search_source,
         inspect_vacancy=inspect_vacancy, evaluate_vacancy=evaluate_vacancy,
         save_match=persist_match, is_strong_match=lambda result: feed_eligible(result) and int(result.get("match_score") or 0) >= 80, on_progress=progress,
@@ -1682,7 +1710,8 @@ def get_run(run_id: int) -> dict:
                    need_info_count,show_count,error_count,source_checked_count,search_directions_count,
                    inspected_count,strong_match_count,source_metrics,started_at,finished_at,
                    last_progress_at,last_error,planner_calls,followup_calls,vacancy_ai_calls,total_llm_calls,
-                   input_tokens,output_tokens,total_tokens,estimated_cost_usd
+                   input_tokens,output_tokens,total_tokens,estimated_cost_usd,
+                   current_step,current_source,current_query
             FROM search_runs WHERE id=%s
         """, (run_id,))
         row = cur.fetchone()
@@ -1739,7 +1768,8 @@ def latest_run(candidate_id: int):
                    need_info_count,show_count,error_count,source_checked_count,search_directions_count,
                    inspected_count,strong_match_count,source_metrics,started_at,finished_at,
                    last_progress_at,last_error,planner_calls,followup_calls,vacancy_ai_calls,total_llm_calls,
-                   input_tokens,output_tokens,total_tokens,estimated_cost_usd
+                   input_tokens,output_tokens,total_tokens,estimated_cost_usd,
+                   current_step,current_source,current_query
             FROM search_runs WHERE candidate_id=%s ORDER BY id DESC LIMIT 1
         """, (candidate_id,))
         row = cur.fetchone()
