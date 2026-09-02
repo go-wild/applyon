@@ -212,7 +212,13 @@ def _has_explicit_fact(profile: dict, facts: list[dict], key: str) -> bool:
 def _decision_questions(profile: dict, facts: list[dict], questions: list[dict]) -> list[dict]:
     result = []
     seen = set()
-    for question in questions:
+    priority = {key: index for index, key in enumerate((
+        "work_format", "remote_only", "work_geography", "minimum_income", "salary_type",
+        "compensation_type", "language_tolerance", "english_tolerance", "excluded_roles",
+        "work_authorization",
+    ))}
+    ordered_questions = sorted(questions, key=lambda item: priority.get(_question_key(item.get("key")), 100))
+    for question in ordered_questions:
         if not isinstance(question, dict):
             continue
         key = _question_key(question.get("key"))
@@ -344,7 +350,7 @@ def answer_current_question(candidate_id: int, answer: str) -> str | None:
             )
             if key in DECISION_CRITICAL_KEYS:
                 preference_update = {key: answer}
-                if key == "work_format":
+                if key in {"work_format", "remote_only"}:
                     preference_update["remote_only"] = normalize_remote_only_answer(answer)
                 cur.execute(
                     """
