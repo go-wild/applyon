@@ -89,6 +89,19 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(evaluated, ["0", "1"])
         self.assertEqual(stats["inspected_count"], 2)
 
+    def test_duplicate_external_ids_are_not_analyzed_twice(self):
+        evaluated = []
+        stats, _ = run_agent(
+            [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],
+            lambda *_: [],
+            [{"source": "remotive", "external_id": "same", "title": "Project Manager"},
+             {"source": "remotive", "external_id": "same", "title": "Project Manager (updated)"}],
+            lambda job: evaluated.append(job["title"]) or {"decision": "SKIP"},
+            limits=AgentLimits(max_steps=1, max_queries=1, max_inspected=10, max_ai_calls=10),
+        )
+        self.assertEqual(evaluated, ["Project Manager"])
+        self.assertEqual(stats["inspected_count"], 1)
+
     def test_duration_limit_stops_followups(self):
         stats, _ = run_agent(
             [{"source": "remotive", "role": "Project Manager", "query": "Project Manager"}],

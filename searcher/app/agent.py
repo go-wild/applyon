@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 from typing import Any, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 @dataclass(frozen=True)
@@ -24,13 +25,18 @@ def hypothesis_key(hypothesis: dict[str, Any]) -> tuple[str, str]:
 
 
 def vacancy_key(job: dict[str, Any]) -> tuple[str, ...]:
-    return (
-        str(job.get("external_id") or "").strip().lower(),
-        str(job.get("source_url") or "").strip().lower(),
-        str(job.get("company") or "").strip().lower(),
-        str(job.get("title") or "").strip().lower(),
-        str(job.get("location") or "").strip().lower(),
-    )
+    source = str(job.get("source") or job.get("_agent_source") or "").strip().lower()
+    external_id = str(job.get("external_id") or "").strip().lower()
+    if external_id:
+        return ("external", source, external_id)
+    source_url = str(job.get("source_url") or "").strip()
+    if source_url:
+        parts = urlsplit(source_url)
+        query = [(key, value) for key, value in parse_qsl(parts.query) if not key.lower().startswith(("utm_", "ref", "source"))]
+        canonical = urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), urlencode(query), ""))
+        return ("url", canonical)
+    values = tuple(str(job.get(key) or "").strip().lower() for key in ("company", "title", "location"))
+    return ("text", *values)
 
 
 class AgentSearchLoop:
